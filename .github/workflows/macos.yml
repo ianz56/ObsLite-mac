@@ -1,0 +1,133 @@
+name: macOS CI
+
+on:
+  push:
+    branches: [feature/macos-port, main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, ${{ matrix.toolchain }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, macos-15]
+        # Keep the first entry in sync with `rust-version` in Cargo.toml.
+        toolchain: ["1.95", stable]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust ${{ matrix.toolchain }}
+        env:
+          TOOLCHAIN: ${{ matrix.toolchain }}
+        run: |
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --component clippy rustfmt
+          rustup default "$TOOLCHAIN"
+          rustc -Vv
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Format check (macOS)
+        run: rustfmt --edition 2024 --check src/mac/*.rs
+      - name: Test
+        run: cargo test --locked
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: macos-15
+            target: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add "$TARGET"
+          rustc -Vv
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Release build
+        env:
+          TARGET: ${{ matrix.target }}
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          cargo build --locked --release --target "$TARGET"
+          icns=$(find "target/$TARGET/release/build" -name icon.icns | head -n 1)
+          [ -n "$icns" ] || { echo "icon.icns not found under target/$TARGET/release/build" >&2; exit 1; }
+          mkdir -p "stage/$TARGET"
+          cp "target/$TARGET/release/obs-lite" "stage/$TARGET/obs-lite"
+          cp "$icns" "stage/$TARGET/icon.icns"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-thin-${{ matrix.target }}
+          path: stage/${{ matrix.target }}/
+          if-no-files-found: error
+
+  package:
+    name: package (universal)
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-thin-x86_64-apple-darwin
+          path: stage/x86_64-apple-darwin
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-thin-aarch64-apple-darwin
+          path: stage/aarch64-apple-darwin
+      - name: Package universal .app and .dmg
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          [ -n "$version" ] || { echo "Failed to read version from Cargo.toml" >&2; exit 1; }
+          chmod +x packaging/macos/package.sh
+          packaging/macos/package.sh \
+            --x86_64 stage/x86_64-apple-darwin/obs-lite \
+            --arm64 stage/aarch64-apple-darwin/obs-lite \
+            --icns stage/aarch64-apple-darwin/icon.icns \
+            --out-dir dist \
+            --version "$version"
+      - name: Validate universal bundle and DMG
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          lipo -info "dist/Obs Lite.app/Contents/MacOS/obs-lite"
+          otool -arch all -L "dist/Obs Lite.app/Contents/MacOS/obs-lite"
+          plutil -lint "dist/Obs Lite.app/Contents/Info.plist"
+          hdiutil verify "dist/obs-lite-$version-macos-universal.dmg"
+          ls -lh dist/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-universal-unsigned
+          path: |
+            dist/*.dmg
+            dist/*.app.zip
+          if-no-files-found: error
