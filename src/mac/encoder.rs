@@ -1,23 +1,382 @@
-//! VideoToolbox H.264 + AudioToolbox AAC encoder skeleton.
+//! VideoToolbox H.264 + AudioToolbox AAC encoder producing constant-frame-rate MP4.
 
-use std::sync::Mutex;
+use std::collections::VecDeque;
+use std::ffi::{CStr, c_char, c_void};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
+use super::ffi::{
+    obs_mac_aac_create, obs_mac_aac_destroy, obs_mac_aac_encode_s16, obs_mac_aac_flush,
+    obs_mac_free_bytes, obs_mac_free_string, obs_mac_vt_create, obs_mac_vt_destroy,
+    obs_mac_vt_encode_bgra, obs_mac_vt_flush,
+};
 use super::mp4_muxer::{MediaFormat, Mp4};
+use crate::audio::{CHANNELS, SAMPLE_RATE};
 use crate::camera::{self, PixelRect, Place};
-use crate::media::{self, Packet};
+use crate::capture::{Placement, placement};
+use crate::i18n::tr;
+use crate::media::{self, Clock, Packet, TICKS_PER_SECOND};
 
 pub type Outputs = media::Outputs<Mp4>;
 pub type PendingFile = media::PendingFile<Mp4>;
 
-pub struct Encoder {
-    name: String,
+/// Maximum frames queued or in-flight inside VideoToolbox before frames are dropped as lagged.
+const VT_MAX_IN_FLIGHT: usize = 8;
+/// Maximum queued PCM blocks before oldest blocks are dropped on backpressure.
+const AUDIO_QUEUE_CAP: usize = 64;
+/// Maximum pooled scratch BGRA buffers for producer -> VideoToolbox transfer.
+const SCRATCH_POOL_MAX: usize = 4;
+/// How long stopping waits for the encoder threads.
+const STOP_WAIT: Duration = Duration::from_secs(10);
+/// Default AAC-LC bitrate (192 kbps).
+const AAC_BITRATE: u32 = 192_000;
+
+pub struct EncoderSettings {
+    pub origin: Option<(u32, u32)>,
+    pub input: (u32, u32),
+    pub output: (u32, u32),
+    pub fps: u32,
+    pub bitrate: u32,
+    pub audio: bool,
+    pub overlay: Option<Place>,
+}
+
+pub struct FrameRef<'a> {
+    pub data: &'a [u8],
+    pub size: (u32, u32),
+    pub stride: usize,
+}
+
+struct CanvasOverlay {
+    rect: PixelRect,
+    picture: Vec<u8>,
+    under: Vec<u8>,
+    saved: bool,
+}
+
+impl CanvasOverlay {
+    fn save_under(&mut self, canvas: &[u8], canvas_w: u32) {
+        copy_rect_from_canvas(canvas, canvas_w, self.rect, &mut self.under);
+        self.saved = true;
+    }
+
+    fn restore_under(&self, canvas: &mut [u8], canvas_w: u32) {
+        if self.saved {
+            paste_rect_to_canvas(canvas, canvas_w, self.rect, &self.under);
+        }
+    }
+}
+
+struct CanvasState {
+    pixels: Vec<u8>,
+    overlay: Option<CanvasOverlay>,
+}
+
+struct VideoFrameJob {
+    pts_100ns: i64,
+    dur_100ns: i64,
+    force_key: bool,
+    bgra: Vec<u8>,
+}
+
+#[derive(Default)]
+struct VideoQueueState {
+    jobs: VecDeque<VideoFrameJob>,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct AudioQueueState {
+    blocks: VecDeque<Vec<u8>>,
+    closed: bool,
+}
+
+struct VtCallbackCtx {
+    output: Arc<Mutex<Outputs>>,
+    avcc: Mutex<Option<Vec<u8>>>,
+    out_size: (u32, u32),
+    in_flight: Arc<AtomicUsize>,
+}
+
+struct AacCallbackCtx {
+    output: Arc<Mutex<Outputs>>,
+}
+
+struct VtSession {
+    handle: *mut c_void,
+    ctx: *mut VtCallbackCtx,
+}
+
+// SAFETY: `VtSession` owns the opaque VideoToolbox handle and callback context and is moved to
+// and exclusively operated from the dedicated `"video-encoder"` thread until destroyed.
+unsafe impl Send for VtSession {}
+
+impl Drop for VtSession {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: `self.handle` was returned by `obs_mac_vt_create`; `obs_mac_vt_destroy`
+            // synchronously completes and invalidates the VTCompressionSession before returning.
+            unsafe { obs_mac_vt_destroy(self.handle) };
+            self.handle = std::ptr::null_mut();
+        }
+        if !self.ctx.is_null() {
+            // SAFETY: `obs_mac_vt_destroy` has invalidated the session, so no further callbacks can
+            // dereference `self.ctx`; it was allocated via `Box::into_raw`.
+            drop(unsafe { Box::from_raw(self.ctx) });
+            self.ctx = std::ptr::null_mut();
+        }
+    }
+}
+
+struct AacSession {
+    handle: *mut c_void,
+    ctx: *mut AacCallbackCtx,
+}
+
+// SAFETY: `AacSession` owns the opaque AudioConverter handle and callback context and is moved to
+// and exclusively operated from the dedicated `"audio-encoder"` thread until destroyed.
+unsafe impl Send for AacSession {}
+
+impl Drop for AacSession {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: `self.handle` was returned by `obs_mac_aac_create` and is destroyed once.
+            unsafe { obs_mac_aac_destroy(self.handle) };
+            self.handle = std::ptr::null_mut();
+        }
+        if !self.ctx.is_null() {
+            // SAFETY: `obs_mac_aac_destroy` has disposed the AudioConverter; `self.ctx` was
+            // allocated via `Box::into_raw`.
+            drop(unsafe { Box::from_raw(self.ctx) });
+            self.ctx = std::ptr::null_mut();
+        }
+    }
+}
+
+struct Inner {
+    canvas: Mutex<CanvasState>,
+    ready: AtomicBool,
+    clock: Arc<Clock>,
+    encoded: AtomicU64,
+    lagged: AtomicU64,
+    in_flight: Arc<AtomicUsize>,
+    stop: AtomicBool,
+    fps: u64,
+    origin: Option<(u32, u32)>,
     input: (u32, u32),
+    video_queue: Mutex<VideoQueueState>,
+    video_cv: Condvar,
+    audio_queue: Mutex<AudioQueueState>,
+    audio_cv: Condvar,
+    scratch_pool: Mutex<Vec<Vec<u8>>>,
+    output: Arc<Mutex<Outputs>>,
+}
+
+pub struct Encoder {
+    inner: Arc<Inner>,
+    threads: Vec<JoinHandle<()>>,
+    input: (u32, u32),
+    audio_enabled: bool,
     overlay: Mutex<Option<Place>>,
+    encoder_name: String,
 }
 
 impl Encoder {
+    pub fn new(
+        s: EncoderSettings,
+        clock: Arc<Clock>,
+        started: Arc<AtomicBool>,
+        outputs: Arc<Mutex<Outputs>>,
+    ) -> Result<Self, String> {
+        let fps = s.fps.max(1);
+        let input = (s.input.0.max(2) & !1, s.input.1.max(2) & !1);
+        let output = (s.output.0.max(2) & !1, s.output.1.max(2) & !1);
+        let in_flight = Arc::new(AtomicUsize::new(0));
+
+        let (vt, encoder_name) = create_vt_session(
+            input, output, fps, s.bitrate, &outputs, &in_flight,
+        )
+        .map_err(|e| {
+            tr!(
+                "no se pudo iniciar el codificador H.264: {}",
+                "could not start the H.264 encoder: {}",
+                e
+            )
+        })?;
+
+        let aac = if s.audio {
+            let (aac_session, asc) = create_aac_session(AAC_BITRATE, &outputs)?;
+            outputs
+                .lock()
+                .unwrap()
+                .set_audio_format(Some(MediaFormat::Audio {
+                    sample_rate: SAMPLE_RATE,
+                    channels: CHANNELS as u16,
+                    asc,
+                }));
+            Some(aac_session)
+        } else {
+            outputs.lock().unwrap().set_audio_format(None);
+            None
+        };
+
+        let canvas_bytes = input.0 as usize * input.1 as usize * 4;
+        let inner = Arc::new(Inner {
+            canvas: Mutex::new(CanvasState {
+                pixels: vec![0u8; canvas_bytes],
+                overlay: None,
+            }),
+            ready: AtomicBool::new(false),
+            clock: clock.clone(),
+            encoded: AtomicU64::new(0),
+            lagged: AtomicU64::new(0),
+            in_flight,
+            stop: AtomicBool::new(false),
+            fps: u64::from(fps),
+            origin: s.origin,
+            input,
+            video_queue: Mutex::new(VideoQueueState::default()),
+            video_cv: Condvar::new(),
+            audio_queue: Mutex::new(AudioQueueState::default()),
+            audio_cv: Condvar::new(),
+            scratch_pool: Mutex::new(Vec::new()),
+            output: outputs,
+        });
+
+        let mut threads: Vec<JoinHandle<()>> = Vec::new();
+        let spawn =
+            |threads: &mut Vec<JoinHandle<()>>, name: &str, work: Box<dyn FnOnce() + Send>| {
+                match thread::Builder::new().name(name.into()).spawn(work) {
+                    Ok(t) => {
+                        threads.push(t);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        inner.stop.store(true, Ordering::Release);
+                        inner.video_queue.lock().unwrap().closed = true;
+                        inner.video_cv.notify_all();
+                        inner.audio_queue.lock().unwrap().closed = true;
+                        inner.audio_cv.notify_all();
+                        for t in threads.drain(..) {
+                            let _ = t.join();
+                        }
+                        Err(e.to_string())
+                    }
+                }
+            };
+
+        spawn(
+            &mut threads,
+            "video-encoder",
+            Box::new({
+                let inner = inner.clone();
+                move || encode_video(&inner, vt)
+            }),
+        )?;
+
+        if let Some(aac) = aac {
+            spawn(
+                &mut threads,
+                "audio-encoder",
+                Box::new({
+                    let inner = inner.clone();
+                    move || encode_audio(&inner, aac)
+                }),
+            )?;
+        }
+
+        // Start clock right before launching the producer thread so initialization overhead is not counted as lag.
+        inner.clock.restart();
+        started.store(true, Ordering::Release);
+
+        spawn(
+            &mut threads,
+            "video-frames",
+            Box::new({
+                let inner = inner.clone();
+                move || produce_frames(&inner)
+            }),
+        )?;
+
+        Ok(Self {
+            inner,
+            threads,
+            input,
+            audio_enabled: s.audio,
+            overlay: Mutex::new(s.overlay),
+            encoder_name,
+        })
+    }
+
     pub fn name(&self) -> &str {
-        &self.name
+        &self.encoder_name
+    }
+
+    pub fn push_frame(&self, frame: &FrameRef<'_>) {
+        if frame.size.0 == 0 || frame.size.1 == 0 || frame.stride < frame.size.0 as usize * 4 {
+            return;
+        }
+        let needed = (frame.size.1 as usize - 1)
+            .saturating_mul(frame.stride)
+            .saturating_add(frame.size.0 as usize * 4);
+        if frame.data.len() < needed {
+            return;
+        }
+
+        let mut canvas = self.inner.canvas.lock().unwrap();
+        let placement_mode = placement(frame.size, self.input, self.inner.origin);
+        match placement_mode {
+            Placement::Copy => {
+                let row_bytes = self.input.0 as usize * 4;
+                for y in 0..self.input.1 as usize {
+                    let src_start = y * frame.stride;
+                    let dst_start = y * row_bytes;
+                    canvas.pixels[dst_start..dst_start + row_bytes]
+                        .copy_from_slice(&frame.data[src_start..src_start + row_bytes]);
+                }
+            }
+            Placement::Crop((ox, oy)) => {
+                let (cw, ch) = (self.input.0 as usize, self.input.1 as usize);
+                let (sw, sh) = (frame.size.0 as usize, frame.size.1 as usize);
+                let copy_w = sw.saturating_sub(ox as usize).min(cw);
+                let copy_h = sh.saturating_sub(oy as usize).min(ch);
+                if copy_w < cw || copy_h < ch {
+                    fill_black_bgra(&mut canvas.pixels);
+                }
+                for y in 0..copy_h {
+                    let src_start = (oy as usize + y) * frame.stride + ox as usize * 4;
+                    let dst_start = y * cw * 4;
+                    canvas.pixels[dst_start..dst_start + copy_w * 4]
+                        .copy_from_slice(&frame.data[src_start..src_start + copy_w * 4]);
+                }
+            }
+            Placement::Scale => {
+                let (left, top, fw, fh) = fit(frame.size, self.input);
+                if (left, top, fw, fh) != (0, 0, self.input.0, self.input.1) {
+                    fill_black_bgra(&mut canvas.pixels);
+                }
+                scale_bgra_bilinear(
+                    frame.data,
+                    frame.size,
+                    frame.stride,
+                    &mut canvas.pixels,
+                    self.input,
+                    (left, top, fw, fh),
+                );
+            }
+        }
+
+        let canvas_w = self.input.0;
+        let CanvasState { pixels, overlay } = &mut *canvas;
+        if let Some(ov) = overlay.as_mut() {
+            ov.save_under(pixels, canvas_w);
+            paste_rect_to_canvas(pixels, canvas_w, ov.rect, &ov.picture);
+        }
+        drop(canvas);
+
+        self.inner.ready.store(true, Ordering::Release);
     }
 
     pub fn overlay_rect(&self, camera: (u32, u32)) -> Option<PixelRect> {
@@ -33,25 +392,772 @@ impl Encoder {
         }
     }
 
-    pub fn clear_overlay(&self) {}
-
-    pub fn push_overlay(&self, _rect: PixelRect, _pixels: &[u8]) {}
-
-    pub fn push_audio(&self, _pcm: Vec<u8>) {}
-
-    pub fn stats(&self) -> (u64, u64) {
-        (0, 0)
+    pub fn clear_overlay(&self) {
+        let mut canvas = self.inner.canvas.lock().unwrap();
+        let CanvasState { pixels, overlay } = &mut *canvas;
+        if let Some(old) = overlay.take() {
+            old.restore_under(pixels, self.input.0);
+        }
     }
 
-    pub fn finish(self) -> Option<PendingFile> {
-        // Phase 3 will drive `Outputs` and `Packet` from VideoToolbox/AudioToolbox callbacks.
-        let _ = (
-            Outputs::take_keyframe_request,
-            |o: &mut Outputs, p: Packet, f: fn() -> Result<MediaFormat, String>| o.video(p, f),
-            Outputs::audio,
-            Outputs::record_error,
-            |p: &Packet| (p.data.len(), p.key),
+    pub fn push_overlay(&self, rect: PixelRect, pixels: &[u8]) {
+        let expected = rect.2 as usize * rect.3 as usize * 4;
+        if rect.2 == 0 || rect.3 == 0 || pixels.len() < expected {
+            return;
+        }
+        if rect.0 + rect.2 > self.input.0 || rect.1 + rect.3 > self.input.1 {
+            return;
+        }
+        let ready = self.inner.ready.load(Ordering::Acquire);
+        let mut canvas = self.inner.canvas.lock().unwrap();
+        let canvas_w = self.input.0;
+        let CanvasState {
+            pixels: canvas_pixels,
+            overlay,
+        } = &mut *canvas;
+        update_overlay(
+            canvas_pixels,
+            canvas_w,
+            ready,
+            overlay,
+            rect,
+            &pixels[..expected],
         );
+    }
+
+    pub fn push_audio(&self, pcm: Vec<u8>) {
+        if !self.audio_enabled || pcm.is_empty() {
+            return;
+        }
+        let mut queue = self.inner.audio_queue.lock().unwrap();
+        if queue.closed {
+            return;
+        }
+        if queue.blocks.len() >= AUDIO_QUEUE_CAP {
+            queue.blocks.pop_front();
+        }
+        queue.blocks.push_back(pcm);
+        self.inner.audio_cv.notify_one();
+    }
+
+    pub fn stats(&self) -> (u64, u64) {
+        (
+            self.inner.encoded.load(Ordering::Relaxed),
+            self.inner.lagged.load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn finish(mut self) -> Option<PendingFile> {
+        self.stop_threads();
+        self.inner.output.lock().unwrap().take_file()
+    }
+
+    fn stop_threads(&mut self) {
+        self.inner.stop.store(true, Ordering::Release);
+        {
+            let mut vq = self.inner.video_queue.lock().unwrap();
+            vq.closed = true;
+            self.inner.video_cv.notify_all();
+        }
+        {
+            let mut aq = self.inner.audio_queue.lock().unwrap();
+            aq.closed = true;
+            self.inner.audio_cv.notify_all();
+        }
+
+        let deadline = Instant::now() + STOP_WAIT;
+        while self.threads.iter().any(|t| !t.is_finished()) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        for t in self.threads.drain(..).filter(JoinHandle::is_finished) {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        if !self.threads.is_empty() {
+            self.stop_threads();
+            if let Some(file) = self.inner.output.lock().unwrap().take_file() {
+                let _ = file.finish();
+            }
+        }
+    }
+}
+
+fn update_overlay(
+    canvas_pixels: &mut [u8],
+    canvas_w: u32,
+    ready: bool,
+    overlay: &mut Option<CanvasOverlay>,
+    rect: PixelRect,
+    pixels: &[u8],
+) {
+    if overlay.as_ref().is_none_or(|o| o.rect != rect) {
+        if let Some(old) = overlay.take() {
+            old.restore_under(canvas_pixels, canvas_w);
+        }
+        let mut new_ov = CanvasOverlay {
+            rect,
+            picture: pixels.to_vec(),
+            under: vec![0u8; pixels.len()],
+            saved: false,
+        };
+        if ready {
+            new_ov.save_under(canvas_pixels, canvas_w);
+        }
+        *overlay = Some(new_ov);
+    } else if let Some(ov) = overlay.as_mut() {
+        ov.picture.copy_from_slice(pixels);
+    }
+
+    if ready && let Some(ov) = overlay.as_ref() {
+        paste_rect_to_canvas(canvas_pixels, canvas_w, ov.rect, &ov.picture);
+    }
+}
+
+fn copy_rect_from_canvas(canvas: &[u8], canvas_w: u32, rect: PixelRect, dst: &mut [u8]) {
+    let (x, y, w, h) = (
+        rect.0 as usize,
+        rect.1 as usize,
+        rect.2 as usize,
+        rect.3 as usize,
+    );
+    let stride = canvas_w as usize * 4;
+    let row_bytes = w * 4;
+    for row in 0..h {
+        let src_start = (y + row) * stride + x * 4;
+        let dst_start = row * row_bytes;
+        if let (Some(src_slice), Some(dst_slice)) = (
+            canvas.get(src_start..src_start + row_bytes),
+            dst.get_mut(dst_start..dst_start + row_bytes),
+        ) {
+            dst_slice.copy_from_slice(src_slice);
+        }
+    }
+}
+
+fn paste_rect_to_canvas(canvas: &mut [u8], canvas_w: u32, rect: PixelRect, src: &[u8]) {
+    let (x, y, w, h) = (
+        rect.0 as usize,
+        rect.1 as usize,
+        rect.2 as usize,
+        rect.3 as usize,
+    );
+    let stride = canvas_w as usize * 4;
+    let row_bytes = w * 4;
+    for row in 0..h {
+        let dst_start = (y + row) * stride + x * 4;
+        let src_start = row * row_bytes;
+        if let (Some(dst_slice), Some(src_slice)) = (
+            canvas.get_mut(dst_start..dst_start + row_bytes),
+            src.get(src_start..src_start + row_bytes),
+        ) {
+            dst_slice.copy_from_slice(src_slice);
+        }
+    }
+}
+
+fn fill_black_bgra(pixels: &mut [u8]) {
+    for px in pixels.as_chunks_mut::<4>().0 {
+        px.copy_from_slice(&[0, 0, 0, 255]);
+    }
+}
+
+/// Computes centered fit `(left, top, width, height)` without upscaling, matching `win/encoder.rs`.
+fn fit((w, h): (u32, u32), (cw, ch): (u32, u32)) -> PixelRect {
+    let (w, h, cw, ch) = (
+        u64::from(w.max(1)),
+        u64::from(h.max(1)),
+        u64::from(cw),
+        u64::from(ch),
+    );
+    let (fw, fh) = if w <= cw && h <= ch {
+        (w, h)
+    } else if cw * h <= ch * w {
+        (cw, (h * cw / w).max(1))
+    } else {
+        ((w * ch / h).max(1), ch)
+    };
+    let (left, top) = ((cw - fw) / 2, (ch - fh) / 2);
+    (left as u32, top as u32, fw as u32, fh as u32)
+}
+
+fn scale_bgra_bilinear(
+    src: &[u8],
+    (sw, sh): (u32, u32),
+    src_stride: usize,
+    dst: &mut [u8],
+    (cw, _ch): (u32, u32),
+    (left, top, dw, dh): PixelRect,
+) {
+    let (sw, sh, dw, dh) = (sw as usize, sh as usize, dw as usize, dh as usize);
+    let dst_stride = cw as usize * 4;
+    if dw == 0 || dh == 0 || sw == 0 || sh == 0 {
+        return;
+    }
+    let fx = sw as f32 / dw as f32;
+    let fy = sh as f32 / dh as f32;
+    for y in 0..dh {
+        let sy = ((y as f32 + 0.5) * fy - 0.5).clamp(0.0, (sh - 1) as f32);
+        let y0 = sy as usize;
+        let ty = sy.fract();
+        let y1 = (y0 + 1).min(sh - 1);
+        let row0 = &src[y0 * src_stride..];
+        let row1 = &src[y1 * src_stride..];
+        let dst_row = &mut dst[(top as usize + y) * dst_stride + left as usize * 4..];
+        for x in 0..dw {
+            let sx = ((x as f32 + 0.5) * fx - 0.5).clamp(0.0, (sw - 1) as f32);
+            let x0 = sx as usize;
+            let tx = sx.fract();
+            let x1 = (x0 + 1).min(sw - 1);
+            let i00 = x0 * 4;
+            let i10 = x1 * 4;
+            let di = x * 4;
+            for c in 0..3 {
+                let p00 = row0[i00 + c] as f32;
+                let p10 = row0[i10 + c] as f32;
+                let p01 = row1[i00 + c] as f32;
+                let p11 = row1[i10 + c] as f32;
+                let top_v = p00 + (p10 - p00) * tx;
+                let bot_v = p01 + (p11 - p01) * tx;
+                dst_row[di + c] = (top_v + (bot_v - top_v) * ty).round() as u8;
+            }
+            dst_row[di + 3] = 255;
+        }
+    }
+}
+
+fn produce_frames(inner: &Inner) {
+    let fps = inner.fps;
+    let frame_bytes = inner.input.0 as usize * inner.input.1 as usize * 4;
+    let mut n = 0u64;
+
+    while !inner.stop.load(Ordering::Acquire) {
+        let now = inner.clock.elapsed();
+        let due = Duration::from_nanos(n * 1_000_000_000 / fps);
+        if !inner.ready.load(Ordering::Acquire) || now < due {
+            thread::sleep(
+                due.saturating_sub(now)
+                    .clamp(Duration::from_millis(1), Duration::from_millis(5)),
+            );
+            continue;
+        }
+
+        let current = (now.as_nanos() * u128::from(fps) / 1_000_000_000) as u64;
+        if current > n + 1 {
+            inner.lagged.fetch_add(current - n, Ordering::Relaxed);
+            n = current;
+        }
+
+        if inner.in_flight.load(Ordering::Acquire) >= VT_MAX_IN_FLIGHT {
+            inner.lagged.fetch_add(1, Ordering::Relaxed);
+            n += 1;
+            continue;
+        }
+
+        let mut buf = inner
+            .scratch_pool
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or_else(|| vec![0u8; frame_bytes]);
+        if buf.len() != frame_bytes {
+            buf.resize(frame_bytes, 0);
+        }
+        {
+            let canvas = inner.canvas.lock().unwrap();
+            buf.copy_from_slice(&canvas.pixels);
+        }
+
+        let force_key = inner.output.lock().unwrap().take_keyframe_request();
+        let pts_100ns = n as i64 * TICKS_PER_SECOND / fps as i64;
+        let dur_100ns = TICKS_PER_SECOND / fps as i64;
+
+        inner.in_flight.fetch_add(1, Ordering::AcqRel);
+        {
+            let mut vq = inner.video_queue.lock().unwrap();
+            if vq.closed {
+                saturating_sub_atomic(&inner.in_flight);
+                break;
+            }
+            vq.jobs.push_back(VideoFrameJob {
+                pts_100ns,
+                dur_100ns,
+                force_key,
+                bgra: buf,
+            });
+            inner.video_cv.notify_one();
+        }
+
+        n += 1;
+    }
+}
+
+fn encode_video(inner: &Inner, vt: VtSession) {
+    let stride = inner.input.0 as usize * 4;
+    loop {
+        let job = {
+            let mut vq = inner.video_queue.lock().unwrap();
+            while vq.jobs.is_empty() && !vq.closed {
+                vq = inner.video_cv.wait(vq).unwrap();
+            }
+            vq.jobs.pop_front()
+        };
+        let Some(job) = job else { break };
+
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        // SAFETY: `vt.handle` is a valid VideoToolbox handle owned exclusively by this thread,
+        // and `job.bgra` has `input.1 * stride` valid bytes.
+        let ok = unsafe {
+            obs_mac_vt_encode_bgra(
+                vt.handle,
+                job.bgra.as_ptr(),
+                stride,
+                job.pts_100ns,
+                job.dur_100ns,
+                job.force_key,
+                &mut err_ptr,
+            )
+        };
+        {
+            let mut pool = inner.scratch_pool.lock().unwrap();
+            if pool.len() < SCRATCH_POOL_MAX {
+                pool.push(job.bgra);
+            }
+        }
+        if !ok {
+            saturating_sub_atomic(&inner.in_flight);
+            let msg = unsafe { take_c_string(err_ptr) }
+                .unwrap_or_else(|| "VideoToolbox encode failed".to_owned());
+            inner.output.lock().unwrap().record_error(msg);
+            break;
+        }
+        inner.encoded.fetch_add(1, Ordering::Relaxed);
+    }
+
+    let mut err_ptr: *mut c_char = std::ptr::null_mut();
+    // SAFETY: `vt.handle` is still valid and exclusively owned by this thread.
+    let flushed = unsafe { obs_mac_vt_flush(vt.handle, &mut err_ptr) };
+    if !flushed {
+        let msg = unsafe { take_c_string(err_ptr) }
+            .unwrap_or_else(|| "VideoToolbox flush failed".to_owned());
+        inner.output.lock().unwrap().record_error(msg);
+    }
+    drop(vt);
+}
+
+fn encode_audio(inner: &Inner, aac: AacSession) {
+    loop {
+        let pcm = {
+            let mut aq = inner.audio_queue.lock().unwrap();
+            while aq.blocks.is_empty() && !aq.closed {
+                aq = inner.audio_cv.wait(aq).unwrap();
+            }
+            aq.blocks.pop_front()
+        };
+        let Some(pcm) = pcm else { break };
+
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        // SAFETY: `aac.handle` is a valid AudioToolbox handle owned exclusively by this thread.
+        let ok =
+            unsafe { obs_mac_aac_encode_s16(aac.handle, pcm.as_ptr(), pcm.len(), &mut err_ptr) };
+        if !ok {
+            let msg = unsafe { take_c_string(err_ptr) }
+                .unwrap_or_else(|| "AudioToolbox AAC encode failed".to_owned());
+            inner.output.lock().unwrap().record_error(msg);
+            break;
+        }
+    }
+
+    let mut err_ptr: *mut c_char = std::ptr::null_mut();
+    // SAFETY: `aac.handle` is still valid and exclusively owned by this thread.
+    let flushed = unsafe { obs_mac_aac_flush(aac.handle, &mut err_ptr) };
+    if !flushed {
+        let msg = unsafe { take_c_string(err_ptr) }
+            .unwrap_or_else(|| "AudioToolbox AAC flush failed".to_owned());
+        inner.output.lock().unwrap().record_error(msg);
+    }
+    drop(aac);
+}
+
+fn create_vt_session(
+    input: (u32, u32),
+    output: (u32, u32),
+    fps: u32,
+    bitrate: u32,
+    outputs: &Arc<Mutex<Outputs>>,
+    in_flight: &Arc<AtomicUsize>,
+) -> Result<(VtSession, String), String> {
+    let ctx = Box::into_raw(Box::new(VtCallbackCtx {
+        output: outputs.clone(),
+        avcc: Mutex::new(None),
+        out_size: output,
+        in_flight: in_flight.clone(),
+    }));
+    let mut name_ptr: *mut c_char = std::ptr::null_mut();
+    let mut err_ptr: *mut c_char = std::ptr::null_mut();
+    // SAFETY: `ctx` is a valid heap pointer that remains alive until `VtSession::drop` after
+    // `obs_mac_vt_destroy`; `vt_packet_cb` matches `ObsMacVideoPacketCb`.
+    let handle = unsafe {
+        obs_mac_vt_create(
+            input.0,
+            input.1,
+            output.0,
+            output.1,
+            fps,
+            bitrate,
+            ctx.cast(),
+            vt_packet_cb,
+            &mut name_ptr,
+            &mut err_ptr,
+        )
+    };
+    let name = unsafe { take_c_string(name_ptr) };
+    let err = unsafe { take_c_string(err_ptr) };
+    if handle.is_null() {
+        // SAFETY: `obs_mac_vt_create` failed so no callback will ever run with `ctx`.
+        drop(unsafe { Box::from_raw(ctx) });
+        return Err(err.unwrap_or_else(|| "VideoToolbox session creation failed".to_owned()));
+    }
+    Ok((
+        VtSession { handle, ctx },
+        name.unwrap_or_else(|| "VideoToolbox H.264".to_owned()),
+    ))
+}
+
+fn create_aac_session(
+    bitrate: u32,
+    outputs: &Arc<Mutex<Outputs>>,
+) -> Result<(AacSession, Vec<u8>), String> {
+    let ctx = Box::into_raw(Box::new(AacCallbackCtx {
+        output: outputs.clone(),
+    }));
+    let mut cookie_ptr: *mut u8 = std::ptr::null_mut();
+    let mut cookie_len: usize = 0;
+    let mut err_ptr: *mut c_char = std::ptr::null_mut();
+    // SAFETY: `ctx` remains valid until `AacSession::drop` after `obs_mac_aac_destroy`.
+    let handle = unsafe {
+        obs_mac_aac_create(
+            bitrate,
+            ctx.cast(),
+            aac_packet_cb,
+            &mut cookie_ptr,
+            &mut cookie_len,
+            &mut err_ptr,
+        )
+    };
+    let asc = unsafe { take_c_bytes(cookie_ptr, cookie_len) }.unwrap_or_else(|| vec![0x11, 0x90]);
+    let err = unsafe { take_c_string(err_ptr) };
+    if handle.is_null() {
+        // SAFETY: `obs_mac_aac_create` failed so no callback can run with `ctx`.
+        drop(unsafe { Box::from_raw(ctx) });
+        return Err(err.unwrap_or_else(|| "AudioToolbox AAC creation failed".to_owned()));
+    }
+    Ok((AacSession { handle, ctx }, asc))
+}
+
+unsafe extern "C" fn vt_packet_cb(
+    ctx: *mut c_void,
+    data: *const u8,
+    len: usize,
+    pts_100ns: i64,
+    dur_100ns: i64,
+    is_key: bool,
+    avcc_nullable: *const u8,
+    avcc_len: usize,
+) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` is a valid `VtCallbackCtx` alive until after `obs_mac_vt_destroy`.
+    let cb = unsafe { &*(ctx as *const VtCallbackCtx) };
+    saturating_sub_atomic(&cb.in_flight);
+
+    if data.is_null() || len == 0 {
+        return;
+    }
+    if !avcc_nullable.is_null() && avcc_len > 0 {
+        // SAFETY: `avcc_nullable` points to `avcc_len` valid bytes for the callback duration.
+        let avcc = unsafe { std::slice::from_raw_parts(avcc_nullable, avcc_len) }.to_vec();
+        *cb.avcc.lock().unwrap() = Some(avcc);
+    }
+
+    // SAFETY: `data` points to `len` valid bytes for the callback duration.
+    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+    let packet = Packet {
+        data: Arc::from(bytes),
+        time: pts_100ns,
+        duration: dur_100ns,
+        key: is_key,
+    };
+
+    let out_size = cb.out_size;
+    cb.output.lock().unwrap().video(packet, || {
+        let avcc = cb
+            .avcc
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| "missing H.264 avcC extradata".to_owned())?;
+        Ok(MediaFormat::Video {
+            width: out_size.0,
+            height: out_size.1,
+            avcc,
+        })
+    });
+}
+
+unsafe extern "C" fn aac_packet_cb(
+    ctx: *mut c_void,
+    data: *const u8,
+    len: usize,
+    pts_100ns: i64,
+    dur_100ns: i64,
+) {
+    if ctx.is_null() || data.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: `ctx` is a valid `AacCallbackCtx` alive until after `obs_mac_aac_destroy`.
+    let cb = unsafe { &*(ctx as *const AacCallbackCtx) };
+    // SAFETY: `data` points to `len` valid bytes for the callback duration.
+    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+    let packet = Packet {
+        data: Arc::from(bytes),
+        time: pts_100ns,
+        duration: dur_100ns,
+        key: true,
+    };
+    cb.output.lock().unwrap().audio(vec![packet]);
+}
+
+fn saturating_sub_atomic(counter: &AtomicUsize) {
+    let mut cur = counter.load(Ordering::Acquire);
+    while cur > 0 {
+        match counter.compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(next) => cur = next,
+        }
+    }
+}
+
+/// SAFETY: `ptr` must be null or allocated by `strdup`/`malloc` in the Swift bridge.
+unsafe fn take_c_string(ptr: *mut c_char) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `ptr` is non-null, NUL-terminated UTF-8 owned by us until `obs_mac_free_string`.
+    let s = unsafe { CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { obs_mac_free_string(ptr) };
+    Some(s)
+}
+
+/// SAFETY: `ptr` must be null or allocated by `malloc` in the Swift bridge for `len` bytes.
+unsafe fn take_c_bytes(ptr: *mut u8, len: usize) -> Option<Vec<u8>> {
+    if ptr.is_null() {
+        return None;
+    }
+    let bytes = if len > 0 {
+        // SAFETY: `ptr` points to `len` valid bytes allocated by `malloc`.
+        Some(unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec())
+    } else {
         None
+    };
+    unsafe { obs_mac_free_bytes(ptr) };
+    bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn temp_mp4(name: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "obs-lite-enc-{name}-{}-{id}.mp4",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn a_moved_webcam_leaves_the_screen_behind_it() {
+        const GREY: [u8; 4] = [128, 128, 128, 255];
+        const MAGENTA: [u8; 4] = [255, 0, 255, 255];
+
+        let mut canvas = GREY.repeat(64 * 64);
+        let mut overlay = None;
+        let draw = |canvas: &mut [u8], overlay: &mut Option<CanvasOverlay>, rect: PixelRect| {
+            let pixels = MAGENTA.repeat(rect.2 as usize * rect.3 as usize);
+            update_overlay(canvas, 64, true, overlay, rect, &pixels);
+        };
+        let pixel = |canvas: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let at = (y * 64 + x) * 4;
+            [canvas[at], canvas[at + 1], canvas[at + 2], canvas[at + 3]]
+        };
+
+        draw(&mut canvas, &mut overlay, (0, 0, 16, 16));
+        assert_eq!(pixel(&canvas, 5, 5), MAGENTA);
+        draw(&mut canvas, &mut overlay, (32, 32, 16, 16));
+        assert_eq!(pixel(&canvas, 5, 5), GREY, "first position restored");
+        assert_eq!(pixel(&canvas, 40, 40), MAGENTA);
+        draw(&mut canvas, &mut overlay, (32, 32, 24, 24));
+        assert_eq!(pixel(&canvas, 52, 52), MAGENTA);
+        overlay.take().unwrap().restore_under(&mut canvas, 64);
+        assert_eq!(pixel(&canvas, 40, 40), GREY);
+        assert_eq!(pixel(&canvas, 52, 52), GREY);
+    }
+
+    #[test]
+    fn fit_centres_and_never_upscales() {
+        assert_eq!(fit((1280, 720), (1280, 720)), (0, 0, 1280, 720));
+        assert_eq!(fit((2560, 1440), (1280, 720)), (0, 0, 1280, 720));
+        assert_eq!(fit((640, 480), (1280, 720)), (320, 120, 640, 480));
+        assert_eq!(fit((1000, 1000), (1280, 720)), (280, 0, 720, 720));
+    }
+
+    #[test]
+    fn videotoolbox_and_audiotoolbox_encode_synthetic_av_into_valid_mp4() {
+        let path = temp_mp4("av");
+        let clock = Arc::new(Clock::new());
+        let started = Arc::new(AtomicBool::new(false));
+        let outputs = Arc::new(Mutex::new(Outputs::default()));
+        outputs.lock().unwrap().start_file(path.clone());
+
+        let enc = Encoder::new(
+            EncoderSettings {
+                origin: None,
+                input: (320, 240),
+                output: (320, 240),
+                fps: 30,
+                bitrate: 1_500_000,
+                audio: true,
+                overlay: Some(Place::default()),
+            },
+            clock,
+            started.clone(),
+            outputs.clone(),
+        )
+        .unwrap();
+
+        assert!(started.load(Ordering::Acquire));
+        assert!(
+            enc.name() == "VideoToolbox H.264 (Hardware)"
+                || enc.name() == "VideoToolbox H.264 (Software)",
+            "unexpected encoder name: {}",
+            enc.name()
+        );
+
+        let mut frame = vec![0u8; 320 * 240 * 4];
+        // Generate 480 samples (10ms) of stereo 440Hz S16LE sine wave per tick
+        let mut audio_phase = 0usize;
+        for i in 0..18 {
+            for (idx, px) in frame.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                px[0] = ((idx + i * 17) & 0xFF) as u8;
+                px[1] = ((i * 29) & 0xFF) as u8;
+                px[2] = ((idx / 320 * 3 + i * 11) & 0xFF) as u8;
+                px[3] = 255;
+            }
+            enc.push_frame(&FrameRef {
+                data: &frame,
+                size: (320, 240),
+                stride: 320 * 4,
+            });
+
+            // ~33ms of 48kHz stereo S16LE PCM (1600 frames = 6400 bytes)
+            let mut pcm = Vec::with_capacity(1600 * 4);
+            for _ in 0..1600 {
+                let sample = ((audio_phase as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin()
+                    * 8000.0) as i16;
+                pcm.extend_from_slice(&sample.to_le_bytes());
+                pcm.extend_from_slice(&sample.to_le_bytes());
+                audio_phase += 1;
+            }
+            enc.push_audio(pcm);
+            thread::sleep(Duration::from_millis(34));
+        }
+
+        for _ in 0..100 {
+            if enc.stats().0 > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let (encoded, _lagged) = enc.stats();
+        assert!(
+            encoded > 0,
+            "expected encoded frames > 0 (err={:?})",
+            outputs.lock().unwrap().encoder_error()
+        );
+
+        let pending = enc.finish().expect("recording file should be started");
+        let saved = pending.finish().unwrap();
+        assert_eq!(saved, path);
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.len() > 256);
+        assert_eq!(&bytes[4..8], b"ftyp");
+        assert!(bytes.windows(4).any(|w| w == b"avcC"));
+        assert!(bytes.windows(4).any(|w| w == b"colr"));
+        assert!(bytes.windows(4).any(|w| w == b"esds"));
+        // Already defragmented by Mp4::finish
+        assert!(!crate::mp4::repair(&path).unwrap());
+
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn videotoolbox_scales_when_input_differs_from_output() {
+        let path = temp_mp4("scale");
+        let clock = Arc::new(Clock::new());
+        let started = Arc::new(AtomicBool::new(false));
+        let outputs = Arc::new(Mutex::new(Outputs::default()));
+        outputs.lock().unwrap().start_file(path.clone());
+
+        let enc = Encoder::new(
+            EncoderSettings {
+                origin: None,
+                input: (640, 480),
+                output: (320, 240),
+                fps: 30,
+                bitrate: 1_000_000,
+                audio: false,
+                overlay: None,
+            },
+            clock,
+            started,
+            outputs.clone(),
+        )
+        .unwrap();
+
+        let frame = [64u8, 128, 192, 255].repeat(640 * 480);
+        for _ in 0..8 {
+            enc.push_frame(&FrameRef {
+                data: &frame,
+                size: (640, 480),
+                stride: 640 * 4,
+            });
+            thread::sleep(Duration::from_millis(35));
+        }
+
+        for _ in 0..100 {
+            if enc.stats().0 > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let (encoded, _) = enc.stats();
+        assert!(
+            encoded > 0,
+            "expected encoded frames > 0 (err={:?})",
+            outputs.lock().unwrap().encoder_error()
+        );
+        enc.finish().unwrap().finish().unwrap();
+        assert!(!crate::mp4::repair(&path).unwrap());
+        std::fs::remove_file(&path).unwrap();
     }
 }
