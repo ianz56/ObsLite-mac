@@ -1,8 +1,19 @@
-//! Carbon RegisterEventHotKey global hotkeys skeleton.
+//! Carbon `RegisterEventHotKey` global hotkeys on macOS.
+
+use std::collections::HashMap;
+use std::ffi::{c_char, c_void, CStr};
+use std::sync::{Arc, Mutex};
 
 use eframe::egui::Key;
 
 use crate::hotkeys::Binding;
+use crate::mac::ffi;
+
+// Carbon modifier masks from `<Carbon/HIToolbox/Events.h>`.
+const CARBON_CMD_KEY: u32 = 1 << 8;
+const CARBON_SHIFT_KEY: u32 = 1 << 9;
+const CARBON_OPTION_KEY: u32 = 1 << 11;
+const CARBON_CONTROL_KEY: u32 = 1 << 12;
 
 /// Maps an `egui::Key` to a macOS Carbon virtual keycode (`kVK_*` from `<Carbon/HIToolbox/Events.h>`).
 pub(crate) fn carbon_key_code(key: Key) -> Option<u32> {
@@ -92,6 +103,32 @@ pub(crate) fn carbon_key_code(key: Key) -> Option<u32> {
     })
 }
 
+fn is_function_key(key: Key) -> bool {
+    matches!(
+        key,
+        Key::F1
+            | Key::F2
+            | Key::F3
+            | Key::F4
+            | Key::F5
+            | Key::F6
+            | Key::F7
+            | Key::F8
+            | Key::F9
+            | Key::F10
+            | Key::F11
+            | Key::F12
+            | Key::F13
+            | Key::F14
+            | Key::F15
+            | Key::F16
+            | Key::F17
+            | Key::F18
+            | Key::F19
+            | Key::F20
+    )
+}
+
 pub fn supports(key: Key) -> bool {
     carbon_key_code(key).is_some()
 }
@@ -104,22 +141,149 @@ pub fn other_key_down() -> bool {
     false
 }
 
-pub struct GlobalHotkeys;
+/// Parses `"Ctrl+Alt+R"` into `(carbon_key_code, carbon_modifiers)`.
+pub(crate) fn parse(text: &str) -> Option<(u32, u32)> {
+    let mut parts: Vec<&str> = text.split('+').collect();
+    let key_name = parts.pop()?;
+    if key_name.is_empty() {
+        return None;
+    }
+    let key = Key::from_name(key_name)?;
+    let key_code = carbon_key_code(key)?;
+    let mut mods = 0u32;
+    let mut has_command_mod = false;
+    for part in parts {
+        match part {
+            "Ctrl" => {
+                mods |= CARBON_CONTROL_KEY;
+                has_command_mod = true;
+            }
+            "Alt" => {
+                mods |= CARBON_OPTION_KEY;
+                has_command_mod = true;
+            }
+            "Shift" => mods |= CARBON_SHIFT_KEY,
+            "Cmd" => {
+                mods |= CARBON_CMD_KEY;
+                has_command_mod = true;
+            }
+            _ => return None,
+        }
+    }
+    if !has_command_mod && !is_function_key(key) {
+        return None;
+    }
+    Some((key_code, mods))
+}
+
+struct CallbackState {
+    bound: Mutex<HashMap<u32, usize>>,
+    on_key: Arc<dyn Fn(usize, bool) + Send + Sync>,
+}
+
+unsafe extern "C" fn hotkey_event_cb(ctx: *mut c_void, hotkey_id: u32, down: bool) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` points to a live `CallbackState` boxed in `GlobalHotkeys::new`;
+    // `Drop` destroys the Carbon handler before freeing `CallbackState`.
+    let state = unsafe { &*(ctx as *const CallbackState) };
+    let index = state
+        .bound
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&hotkey_id)
+        .copied();
+    if let Some(index) = index {
+        (state.on_key)(index, down);
+    }
+}
+
+pub struct GlobalHotkeys {
+    handle: *mut c_void,
+    state: *mut CallbackState,
+    next_id: u32,
+}
+
+// SAFETY: `handle` is an opaque Swift `ObsMacHotkeysManager` guarded by an internal `NSLock`,
+// and `state` wraps `Mutex` + `Arc<dyn Fn(...) + Send + Sync>`.
+unsafe impl Send for GlobalHotkeys {}
 
 impl GlobalHotkeys {
-    pub fn new(_on_key: impl Fn(usize, bool) + Send + Sync + 'static) -> Result<Self, String> {
-        Err("macOS global hotkeys are not implemented yet".to_owned())
+    pub fn new(on_key: impl Fn(usize, bool) + Send + Sync + 'static) -> Result<Self, String> {
+        let state = Box::into_raw(Box::new(CallbackState {
+            bound: Mutex::new(HashMap::new()),
+            on_key: Arc::new(on_key),
+        }));
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        // SAFETY: `state` is valid until `obs_mac_hotkeys_destroy` completes (or freed on error below),
+        // `hotkey_event_cb` matches `ObsMacHotkeyEventCb`, and `err_ptr` is a valid out-pointer.
+        let handle =
+            unsafe { ffi::obs_mac_hotkeys_create(state.cast(), hotkey_event_cb, &mut err_ptr) };
+        if handle.is_null() {
+            let message = if err_ptr.is_null() {
+                "Failed to initialize Carbon global hotkeys".to_owned()
+            } else {
+                // SAFETY: `err_ptr` was allocated with `strdup` in Swift.
+                let msg = unsafe { CStr::from_ptr(err_ptr) }
+                    .to_string_lossy()
+                    .into_owned();
+                // SAFETY: `err_ptr` is freed once here.
+                unsafe { ffi::obs_mac_free_string(err_ptr) };
+                msg
+            };
+            // SAFETY: `obs_mac_hotkeys_create` failed and did not retain any callback handler.
+            drop(unsafe { Box::from_raw(state) });
+            return Err(message);
+        }
+        Ok(Self {
+            handle,
+            state,
+            next_id: 1,
+        })
     }
 
     pub fn bind(&mut self, bindings: &[Binding]) -> Vec<String> {
-        bindings
-            .iter()
-            .filter(|b| !b.id.is_empty())
-            .map(|b| b.text.clone())
-            .collect()
+        self.unbind();
+        let mut bound = HashMap::new();
+        let mut failed = Vec::new();
+        for (index, binding) in bindings.iter().enumerate() {
+            if binding.id.is_empty() {
+                failed.push(binding.text.clone());
+                continue;
+            }
+            let Some((key_code, carbon_mods)) = parse(&binding.text) else {
+                failed.push(binding.text.clone());
+                continue;
+            };
+            let id = self.next_id;
+            self.next_id = self.next_id.wrapping_add(1).max(1);
+            // SAFETY: `self.handle` is a valid live `ObsMacHotkeysManager` handle.
+            let ok =
+                unsafe { ffi::obs_mac_hotkeys_register(self.handle, id, key_code, carbon_mods) };
+            if ok {
+                bound.insert(id, index);
+            } else {
+                failed.push(binding.text.clone());
+            }
+        }
+        // SAFETY: `self.state` remains valid until `Drop` after `obs_mac_hotkeys_destroy`.
+        let state = unsafe { &*self.state };
+        *state.bound.lock().unwrap_or_else(|e| e.into_inner()) = bound;
+        failed
     }
 
-    pub fn unbind(&mut self) {}
+    pub fn unbind(&mut self) {
+        // SAFETY: `self.state` remains valid until `Drop` after `obs_mac_hotkeys_destroy`.
+        let state = unsafe { &*self.state };
+        state
+            .bound
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        // SAFETY: `self.handle` is a valid live `ObsMacHotkeysManager` handle.
+        unsafe { ffi::obs_mac_hotkeys_unregister_all(self.handle) };
+    }
 
     pub fn take_error(&self) -> Option<String> {
         None
@@ -127,5 +291,124 @@ impl GlobalHotkeys {
 
     pub fn take_unassigned(&self) -> Vec<usize> {
         Vec::new()
+    }
+}
+
+impl Drop for GlobalHotkeys {
+    fn drop(&mut self) {
+        self.unbind();
+        // SAFETY: `self.handle` is destroyed once here, removing the Carbon event handler
+        // before `self.state` is freed below.
+        unsafe { ffi::obs_mac_hotkeys_destroy(self.handle) };
+        // SAFETY: `self.state` was allocated via `Box::into_raw` and no handler can reference it now.
+        drop(unsafe { Box::from_raw(self.state) });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keycode_and_modifier_mapping_matches_carbon() {
+        assert_eq!(
+            parse("Ctrl+Alt+R"),
+            Some((0x0F, CARBON_CONTROL_KEY | CARBON_OPTION_KEY))
+        );
+        assert_eq!(
+            parse("Ctrl+Shift+5"),
+            Some((0x17, CARBON_CONTROL_KEY | CARBON_SHIFT_KEY))
+        );
+        assert_eq!(parse("F9"), Some((0x65, 0)));
+        assert_eq!(
+            parse("Ctrl+Alt+Up"),
+            Some((0x7E, CARBON_CONTROL_KEY | CARBON_OPTION_KEY))
+        );
+        assert_eq!(
+            parse("Cmd+Shift+Space"),
+            Some((0x31, CARBON_CMD_KEY | CARBON_SHIFT_KEY))
+        );
+
+        for key in [
+            Key::A,
+            Key::Z,
+            Key::Num0,
+            Key::F1,
+            Key::F20,
+            Key::ArrowDown,
+            Key::ArrowLeft,
+            Key::ArrowRight,
+            Key::Equals,
+            Key::OpenBracket,
+            Key::CloseBracket,
+            Key::Backtick,
+            Key::Backspace,
+            Key::Delete,
+        ] {
+            assert!(supports(key), "{key:?}");
+        }
+        assert!(!supports(Key::ControlLeft));
+        assert!(!supports(Key::CapsLock));
+    }
+
+    #[test]
+    fn alone_and_other_key_down_are_false_on_macos() {
+        for key in [
+            Key::ControlLeft,
+            Key::ControlRight,
+            Key::AltLeft,
+            Key::AltRight,
+            Key::ShiftLeft,
+            Key::ShiftRight,
+            Key::CapsLock,
+            Key::F9,
+        ] {
+            assert!(!alone(key), "{key:?}");
+        }
+        assert!(!other_key_down());
+    }
+
+    #[test]
+    fn invalid_combinations_are_rejected_and_reported_by_bind() {
+        for bad in [
+            "",
+            "Ctrl+Alt+",
+            "Hyper+R",
+            "ControlLeft",
+            "CapsLock",
+            "R",
+            "Shift+R",
+        ] {
+            assert_eq!(parse(bad), None, "{bad:?}");
+        }
+
+        let mut hotkeys = GlobalHotkeys::new(|_, _| {}).expect("Carbon hotkey manager");
+        let bindings = vec![
+            Binding {
+                id: "bad-empty",
+                description: String::new(),
+                text: String::new(),
+            },
+            Binding {
+                id: "bad-mod",
+                description: String::new(),
+                text: "Hyper+R".into(),
+            },
+            Binding {
+                id: "bad-alone",
+                description: String::new(),
+                text: "ControlLeft".into(),
+            },
+            Binding {
+                id: "bad-plain",
+                description: String::new(),
+                text: "Shift+R".into(),
+            },
+        ];
+        let failed = hotkeys.bind(&bindings);
+        assert_eq!(failed, vec!["", "Hyper+R", "ControlLeft", "Shift+R"]);
+        assert_eq!(hotkeys.take_error(), None);
+        assert!(hotkeys.take_unassigned().is_empty());
+        hotkeys.unbind();
     }
 }
