@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>Obs Lite</string>
+    <key>CFBundleExecutable</key>
+    <string>obs-lite</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIdentifier</key>
+    <string>io.github.25Dark25.ObsLite</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Obs Lite</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.9.9</string>
+    <key>CFBundleVersion</key>
+    <string>0.9.9</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSSupportsAutomaticGraphicsSwitching</key>
+    <true/>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Obs Lite captures your screen or application windows for recording and preview.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Obs Lite captures your microphone audio when enabled in Audio Mixer or Settings.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>Obs Lite captures your webcam for the picture-in-picture overlay.</string>
+</dict>
+</plist>

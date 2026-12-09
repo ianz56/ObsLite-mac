@@ -17,6 +17,10 @@ mod update;
 mod linux;
 #[cfg(target_os = "linux")]
 use linux as platform;
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(target_os = "macos")]
+use mac as platform;
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
@@ -43,7 +47,7 @@ fn main() -> eframe::Result {
     }
 
     // Started again while it runs (hidden in the tray, say): the open window comes back instead.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if !platform::sys::single_instance(config::path()) {
         return Ok(());
     }

@@ -8,7 +8,7 @@ use crate::config::{Quality, Region, Resolution};
 use crate::i18n::tr;
 
 pub use crate::platform::capture::{Session, list_audio_apps, list_sources};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub use crate::platform::capture::window_open;
 #[cfg(target_os = "linux")]
 pub use crate::platform::capture::forget_choice;
@@ -156,7 +156,7 @@ pub fn crop_rgba(rgba: &[u8], width: u32, region: Region) -> Vec<u8> {
 }
 
 /// How a captured frame goes onto a recording `input` pixels in size.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Placement {
     /// The frame is the recording's size.
@@ -169,7 +169,7 @@ pub(crate) enum Placement {
 
 /// Where a `frame`-sized picture goes: `region` is the top-left corner of the recorded region,
 /// if there is one. A recording is even-sized, so an odd frame loses its last column or row.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn placement(frame: (u32, u32), input: (u32, u32), region: Option<(u32, u32)>) -> Placement {
     match region {
         Some((0, 0)) | None if frame == input => Placement::Copy,

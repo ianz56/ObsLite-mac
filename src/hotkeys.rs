@@ -15,7 +15,7 @@ pub const PUSH_TO_TALK_2: &str = "push-to-talk-2";
 pub struct Binding {
     pub id: &'static str,
     // Only desktops that keep the shortcuts themselves (the Linux portal) use it.
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub description: String,
     pub text: String,
 }

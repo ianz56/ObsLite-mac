@@ -387,7 +387,7 @@ impl App {
             Err(e) => app.set_status(tr!("Icono de la bandeja no disponible: {}", "Tray icon unavailable: {}", e), None, true),
         }
         // Obs Lite started again: as if its tray icon were clicked.
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             let (commands, ctx) = (app.tray_commands.clone(), cc.egui_ctx.clone());
             crate::platform::sys::on_show_request(move || {
@@ -612,7 +612,7 @@ impl App {
         if self.active_session().is_some() {
             return;
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some(SourceId::Window(w)) = self.selected
             && !capture::window_open(w)
             && !self.follow_window(ctx)
@@ -637,7 +637,7 @@ impl App {
     /// The selected window was closed. A game switching between full screen and a window closes
     /// its window and opens a new one with the same name, maybe a moment later: that one is
     /// selected instead. It is looked for every 250 ms for 2 s; then the source is lost.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn follow_window(&mut self, ctx: &egui::Context) -> bool {
         // Only a window that was not there before: not another one already open with that name.
         let known: Vec<SourceId> = self.sources.iter().map(|s| s.id).collect();
@@ -954,6 +954,10 @@ impl App {
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        #[cfg(target_os = "macos")]
+        if let Some(window) = self.native_window {
+            crate::platform::sys::activate_window(window);
+        }
     }
 
     /// Keeps where the window is and how big, for `on_exit` to save. Minimized or full screen it
@@ -1245,8 +1249,12 @@ impl App {
                 None if matches!(self.selected, Some(SourceId::Window(w)) if capture::window_open(w)) => self.source_lost(
                     tr!("Windows dejó de capturar esta ventana. Usa Captura de pantalla.", "Windows stopped capturing this window. Use Display Capture instead.").into(),
                 ),
+                #[cfg(target_os = "macos")]
+                None if matches!(self.selected, Some(SourceId::Window(w)) if capture::window_open(w)) => self.source_lost(
+                    tr!("La fuente ya no está disponible. Añade otra con el botón +.", "The source is no longer available. Add another one with the + button.").into(),
+                ),
                 // Its window was closed: a new one of the same name is looked for.
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 None if matches!(self.selected, Some(SourceId::Window(_))) => self.restart_preview(ctx),
                 None => self.source_lost(
                     tr!("La fuente ya no está disponible. Añade otra con el botón +.", "The source is no longer available. Add another one with the + button.").into(),
@@ -1632,7 +1640,7 @@ impl App {
             ui.add_enabled_ui(!recording, |ui| {
                 ui.horizontal(|ui| {
                     let mut camera_choice = None;
-                    #[cfg_attr(not(windows), allow(unused_mut))]
+                    #[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_mut))]
                     let mut app_choice: Option<String> = None;
                     let add = ui.menu_button(RichText::new(" + ").strong(), |ui| {
                         let mut chosen = None;
@@ -1642,7 +1650,7 @@ impl App {
                             capture::forget_choice();
                             chosen = Some(SourceId::Portal);
                         }
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "macos"))]
                         ui.menu_button(tr!("Captura de pantalla", "Display Capture"), |ui| {
                             for s in self.sources.iter().filter(|s| matches!(s.id, SourceId::Monitor(_))) {
                                 if ui.button(&s.label).clicked() {
@@ -1650,7 +1658,7 @@ impl App {
                                 }
                             }
                         });
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "macos"))]
                         ui.menu_button(tr!("Captura de ventana", "Window Capture"), |ui| {
                             egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
                                 for s in self.sources.iter().filter(|s| matches!(s.id, SourceId::Window(_))) {
@@ -1660,7 +1668,7 @@ impl App {
                                 }
                             });
                         });
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "macos"))]
                         ui.menu_button(tr!("Captura de audio de aplicación", "Application Audio Capture"), |ui| {
                             egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
                                 for app in &self.audio_apps {
@@ -2233,6 +2241,8 @@ fn settings_page(ui: &mut egui::Ui, dialog: &mut SettingsDialog, system: &[Devic
                     ui.label(tr!("Actualizaciones", "Updates"));
                     ui.checkbox(&mut c.check_updates, tr!("Buscar versiones nuevas al iniciar", "Check for new versions at startup"));
                     ui.end_row();
+                }
+                if cfg!(any(windows, target_os = "macos")) {
                     ui.label(tr!("Captura", "Capture"));
                     ui.checkbox(&mut c.hide_from_capture, tr!("Ocultar Obs Lite de la captura de pantalla", "Hide Obs Lite from screen capture"));
                     ui.end_row();
@@ -2375,7 +2385,7 @@ impl eframe::App for App {
         let no_preview = hidden || (!self.config.preview && !self.picking_region);
         if let Some(session) = self.active_session().or(self.preview.as_ref()) {
             session.shared.preview_hidden.store(no_preview, Ordering::Release);
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             if !no_preview && (self.texture.is_some() || self.active_session().is_some()) {
                 session.refresh_preview_if_needed();
             }
@@ -2426,7 +2436,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         crate::platform::sys::stop_show_requests();
         if self.window_place.is_some() {
             self.config.window = self.window_place;
@@ -3770,7 +3780,7 @@ mod tests {
         assert_eq!(status.file.as_deref(), Some(std::path::Path::new("rec.mp4")));
         // A new window of the same name is looked for a moment (a game switching to full screen
         // opens one), then the closed window is no longer the source.
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             assert!(app.window_gone.is_some(), "a new window is not looked for");
             let now = Instant::now();
