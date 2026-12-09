@@ -1312,3 +1312,79 @@ Not verified for this release: Windows 10, a 60 Hz screen and other graphics car
 screen or other display scales, Linux outside CI (two shortcuts for one action through a desktop's
 portal, the preview at 30 a second; the Flatpak is built and validated there), and *Update now*
 from 0.9.8 to 0.9.9 (only possible once 0.9.9 is published).
+
+---
+
+## macOS (`ObsLite-mac`, `feature/macos-port`)
+
+### Automated macOS Tests
+
+Run by CI on every push to `feature/macos-port`/`main` and every pull request via `.github/workflows/macos.yml` (`macos-15-intel` for `x86_64-apple-darwin` and `macos-15` for `aarch64-apple-darwin`, Rust `1.95` and `stable`):
+
+```sh
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+```
+
+| Test | Checks |
+|---|---|
+| `mac::capture::tests::the_main_screen_comes_first` | Primary display (`CGDisplayIsMain`) is always sorted first when listing capture sources. |
+| `mac::capture::tests::window_labels_preserve_delimiter_and_avoid_duplicates` | Window capture source labels preserve `" — "` delimiter for `window_app` parsing without duplicate suffixes. |
+| `mac::capture::tests::audio_apps_are_deduplicated_and_sorted` | Application audio candidates are deduplicated by bundle/executable and sorted cleanly. |
+| `mac::capture::tests::invalid_window_ids_are_not_open_and_fail_cleanly` | Invalid/zero window IDs report `window_open == false` and fail cleanly on session start. |
+| `mac::capture::tests::shared_layout_snapshot_and_hidden_preview_refresh_work` | `Shared` BGRA snapshot read-back, row stride handling, and deferred preview refresh when the window was hidden. |
+| `mac::capture::tests::region_and_placement_match_capture_sizes` | `recorded_area` region clipping and `Placement` (`Copy`/`Crop`/`Scale`) geometry match captured source dimensions. |
+| `mac::encoder::tests::a_moved_webcam_leaves_the_screen_behind_it` | Moving/resizing/clearing the webcam overlay restores the underlying canvas pixels on a still screen. |
+| `mac::encoder::tests::fit_centres_and_never_upscales` | Resized window placement scales down to fit, never upscales, and centres cleanly. |
+| `mac::encoder::tests::videotoolbox_and_audiotoolbox_encode_synthetic_av_into_valid_mp4` | VideoToolbox H.264 + AudioToolbox AAC-LC encode synthetic BGRA + S16LE PCM frames into a defragmented, `avcC`/`colr`/`esds`-signalled regular MP4. |
+| `mac::encoder::tests::videotoolbox_scales_when_input_differs_from_output` | `VTPixelTransferSession` downscales input frames to target output dimensions cleanly. |
+| `mac::encoder::tests::repeated_start_stop_cycles_clean_up_and_produce_valid_mp4s` | Repeated encoder start/stop cycles leak no CF/CV state and finalize valid MP4 files. |
+| `mac::encoder::tests::benchmark_1080p_and_4k_profiles` | Ignored by default (`cargo test --release -- --ignored benchmark_1080p_and_4k_profiles`): measures VideoToolbox + AudioToolbox throughput, CPU, RSS, `lagged`, cadence, and A/V sync across `1080p30`, `1080p60`, `4K30`, and `4K60`. |
+| `mac::mp4_muxer::tests::fragmented_mp4_defragments_to_regular_mp4_and_locks_while_open` | Pure-Rust `Mp4` acquires `File::try_lock()` while open (blocking `mp4::repair`) and defragments into a regular MP4 on finish. |
+| `mac::mp4_muxer::tests::crash_truncation_mid_fragment_recovers_all_prior_fragments` | Truncating a fragmented MP4 mid-`mdat` recovers all prior whole fragments via `crate::mp4::repair`. |
+| `mac::audio::tests::system_and_app_inputs_honestly_return_no_output_devices` | `list_devices` returns an empty list honestly for `System`, `SystemExcept`, and `Application` (ScreenCaptureKit captures system/app mix directly). |
+| `mac::audio::tests::mic_device_enumeration_is_safe` | Core Audio microphone enumeration executes safely on any host (even headless CI without hardware mics). |
+| `mac::audio::tests::planar_mono_and_stereo_normalize_to_interleaved_stereo` | Planar mono/stereo float buffers normalize to 48 kHz interleaved stereo `f32`. |
+| `mac::audio::tests::interleaved_mono_and_multichannel_normalize_to_stereo` | Interleaved mono and >2-channel buffers normalize cleanly to interleaved stereo `f32`. |
+| `mac::camera::tests::camera_device_enumeration_is_safe` | `AVCaptureDeviceDiscoverySession` runs safely without blocking on TCC permission. |
+| `mac::camera::tests::stride_padding_is_packed_tightly` | Padded `CVPixelBuffer` camera rows pack tightly into BGRA `CameraFrame`, rejecting short buffers. |
+| `mac::camera::tests::best_mode_prefers_25fps_and_caps_width_at_1280` | Camera mode ranking prefers `>= 25 fps` and caps width at 1280 px. |
+| `mac::camera::tests::localized_camera_errors_use_existing_translations` | macOS camera permission/disconnect errors reuse existing `tr!` keys across all 11 languages. |
+| `mac::hotkeys::tests::keycode_and_modifier_mapping_matches_carbon` | `egui::Key` and modifiers map accurately to Carbon `kVK_*` virtual keycodes and modifier masks. |
+| `mac::hotkeys::tests::alone_and_other_key_down_are_false_on_macos` | `alone()` and `other_key_down()` return `false` honestly on macOS. |
+| `mac::hotkeys::tests::invalid_combinations_are_rejected_and_reported_by_bind` | Unparseable/unsupported hotkey strings are rejected and returned by `GlobalHotkeys::bind`. |
+| `mac::sys::tests::preferred_language_list_maps_bcp47_tags_and_falls_back` | BCP-47 preferred language lists (`zh-Hant-TW`, `zh-Hans-CN`, `pt-BR`, etc.) map cleanly with English fallback. |
+| `mac::sys::tests::cjk_font_resolves_japanese_and_both_chinese_variants` | CoreText resolves Japanese, Simplified Chinese, and Traditional Chinese fonts including exact `.ttc` face indices. |
+| `mac::sys::tests::local_time_and_process_cpu_time_return_valid_values` | `local_time()` and `process_cpu_time()` (100 ns units) return valid values. |
+| `mac::sys::tests::a_second_start_shows_the_first_window_until_it_closes` | Unix-domain socket `single_instance` forwards `"SHOW"` to the primary instance and releases cleanly on exit. |
+| `tests/macos_cli.rs::packaging_plists_are_valid_and_contain_required_keys` | Validates `packaging/macos/Info.plist` and `entitlements.plist` via `plutil` and checks required keys. |
+| `tests/macos_cli.rs::package_script_and_workflows_pass_structural_checks` | Verifies `packaging/macos/package.sh` (`bash -n`) and `.github/workflows/macos*.yml` structure. |
+| `tests/macos_cli.rs::cli_selftest_720p_produces_valid_regular_mp4_or_skips_without_tcc` | Runs `obs-lite --selftest 3 ... 720` when Screen Recording TCC permission is granted (skips gracefully in headless CI without TCC). |
+
+### Measured Intel macOS Hardware Results
+
+Host: `11th Gen Intel(R) Core(TM) i5-11320H @ 3.20GHz`, macOS `26.7.3`, `3200×2132` Retina display, `rustc 1.100.1`.
+
+#### Synthetic Encoder Benchmark Profiles (`benchmark_1080p_and_4k_profiles`, 3 s each)
+
+| Profile | Encoder | Encoded | Lagged | CPU (% of 1 core, CPU / Wall) | Peak RSS | `push_frame` avg / max | Cadence avg / max | MP4 Size | Video / Audio / A/V Delta | `mp4::repair` |
+|---|---|---:|---:|---|---:|---|---|---:|---|---|
+| `1080p30` (1920×1080@30, 6.0 Mbps) | `VideoToolbox H.264 (Hardware)` | 90 | 0 | `30.05%` (`0.991s` / `3.297s`) | `56.50 MB` | `2.014 / 4.051 ms` | `33.368 / 37.091 ms` | `1.49 MB` | `3.033s` / `3.072s` / `38.67 ms` | `Ok(false)` |
+| `1080p60` (1920×1080@60, 12.0 Mbps) | `VideoToolbox H.264 (Hardware)` | 180 | 0 | `48.90%` (`1.531s` / `3.131s`) | `61.11 MB` | `2.958 / 4.515 ms` | `16.669 / 18.963 ms` | `3.14 MB` | `3.017s` / `3.072s` / `55.33 ms` | `Ok(false)` |
+| `4K30` (3840×2160@30, 24.0 Mbps) | `VideoToolbox H.264 (Hardware)` | 90 | 0 | `61.35%` (`1.933s` / `3.150s`) | `235.71 MB` | `9.760 / 37.655 ms` | `33.384 / 37.868 ms` | `2.80 MB` | `3.000s` / `3.072s` / `72.00 ms` | `Ok(false)` |
+| `4K60` (3840×2160@60, 48.0 Mbps) | `VideoToolbox H.264 (Hardware)` | 115 | 63 | `73.82%` (`2.513s` / `3.404s`) | `308.11 MB` | `7.870 / 29.050 ms` | `16.669 / 30.737 ms` | `6.40 MB` | `3.000s` / `3.072s` / `72.00 ms` | `Ok(false)` |
+
+*(At `4K60` on i5-11320H, `lagged=63` reflects the integrated Quick Sync / VideoToolbox hardware encoder throughput ceiling and `VT_MAX_IN_FLIGHT` bounded-queue drops rather than unbounded memory growth.)*
+
+#### Live Host `--selftest` Captures (ScreenCaptureKit + VideoToolbox + AudioToolbox)
+
+| Command / Mode | Result |
+|---|---|
+| `--selftest 5 720p` (`3200×2132` -> `1080×720`) | `captured frames=19`, `encoded=275`, `lagged=7`, `1.59s` CPU (`0.99u + 0.60s`) over `5.56s` wall, `307.32 MiB` max RSS (`239.44 MiB` peak footprint), `3.1 MB` MP4 |
+| `--selftest 5` native (`3200×2132`) | `captured frames=19`, `encoded=178`, `lagged=102`, `1.53s` CPU (`0.90u + 0.63s`) over `5.76s` wall, `336.66 MiB` max RSS (`310.24 MiB` peak footprint), `12 MB` MP4 |
+| `--selftest 6 pause 720 replay preview shot region webcam` (`960×540` region) | `captured frames=29`, `encoded=393`, `lagged=0`, `3 preview pictures (640×426)`, `1.5 MB` main MP4 + `1.2 MB` replay MP4 + `1.3 MB` PNG (`3200×2132`), regular MP4s with `avcC`/`colr`/`esds` |
+
+### Not Yet Tested on Physical macOS Hardware
+
+- **Physical Apple Silicon (`aarch64-apple-darwin`) runtime execution:** `aarch64-apple-darwin` compilation and universal binary/`lipo`/`otool` packaging are verified locally via cross-compilation and on GitHub Actions `macos-15` runners, but runtime capture/encoding/audio on physical Apple Silicon hardware has **not** yet been run.
+- **Interactive GUI & hardware peripherals:** Interactive GUI click-through (`tray-icon` NSStatusBar menu clicks, non-activating `NSPanel` flash HUD, `UNUserNotificationCenter` inside a bundled/signed `.app`), live physical webcam hardware, live physical microphone/application audio playback verification, and live Carbon global hotkey presses in desktop sessions have **not** yet been verified interactively on physical hardware.

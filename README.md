@@ -2,8 +2,8 @@
 
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/17716/badge)](https://www.bestpractices.dev/projects/17716)
 
-Lightweight screen recorder for Windows and Linux, a small alternative to OBS Studio for recording:
-on Windows a single ~8 MB `.exe`, on Linux a ~4 MB Flatpak, with no bundled browser. The interface
+Lightweight screen recorder for Windows, Linux, and macOS, a small alternative to OBS Studio for recording:
+on Windows a single ~8 MB `.exe`, on Linux a ~4 MB Flatpak, and on macOS a native universal `.app`/`.dmg` (`x86_64` + `arm64`), with no bundled browser. The interface
 follows OBS Studio, so OBS users find everything where they expect it.
 
 **Website and downloads: <https://25dark25.github.io/ObsLite/>** (in the same 11 languages as the app)
@@ -82,6 +82,21 @@ every 2 s and no B-frames. Recording, OBS takes a little less CPU; Obs Lite less
 - Linux: Flatpak, PipeWire and a desktop with the screen-sharing portal (GNOME, KDE Plasma and
   most Wayland desktops). Tested: GNOME 50 on Wayland with the x264 software encoder, and COSMIC
   (Pop!_OS 24.04) with Intel VA-API.
+- macOS (`ObsLite-mac` port): macOS 13.0 (Ventura) or later on Intel (`x86_64`) or Apple Silicon
+  (`aarch64`), built as a Universal Binary (`.app` / `.dmg`). Uses native Apple frameworks
+  (ScreenCaptureKit, VideoToolbox H.264 with hardware-preferred and software fallback, AudioToolbox
+  AAC, Core Audio, AVFoundation, Carbon, AppKit, CoreText, UserNotifications). Tested on an Intel
+  macOS host; physical Apple Silicon runtime testing is not yet completed (CI builds verify
+  `aarch64-apple-darwin` compilation).
+
+### macOS TCC Permissions
+
+macOS requires explicit Privacy & Security (TCC) consent the first time each capability is used:
+- **Screen & System Audio Recording**: required for display/window capture, region recording,
+  screenshots, and ScreenCaptureKit system/application audio (`System Settings › Privacy & Security ›
+  Screen & System Audio Recording`).
+- **Microphone**: required when enabling *Mic/Aux* (`System Settings › Privacy & Security › Microphone`).
+- **Camera**: required when adding a *Video Capture Device* (`System Settings › Privacy & Security › Camera`).
 
 ## Quick start
 
@@ -100,9 +115,16 @@ every 2 s and no B-frames. Recording, OBS takes a little less CPU; Obs Lite less
    - **Arch Linux** (unofficial community repository, [obslite-arch](https://github.com/jaweed3/obslite-arch)):
      add the repository to `/etc/pacman.conf` and install with `sudo pacman -Syu obs-lite`
      (no Flatpak runtime required).
+   - **macOS (`obs-lite-X.Y.Z-macos-universal.dmg` / `Obs Lite.app`)**: open the `.dmg` and drag
+     *Obs Lite.app* to *Applications*.
+     > **Unsigned development builds:** When built without Developer ID signing/notarization secrets,
+     > macOS Gatekeeper will block first launch from the Finder. Right-click *Obs Lite.app* › *Open*
+     > (or clear the quarantine attribute on a locally trusted build with
+     > `xattr -dr com.apple.quarantine "/Applications/Obs Lite.app"`).
 2. Press *Start Recording* (*Iniciar Grabación* in Spanish), or `Ctrl+Alt+R`. By default it
-   records the main display and desktop audio at 60 fps to your *Videos* folder.
-   On Linux, the desktop first asks which screen or window to share.
+   records the main display and desktop audio at 60 fps to your *Videos* folder (*Movies* on macOS).
+   On Linux, the desktop first asks which screen or window to share; on macOS, grant Screen & System
+   Audio Recording permission when prompted and relaunch if macOS requests it.
 
 ## Interface
 
@@ -225,7 +247,8 @@ The same interface and recordings, with what Linux desktops allow:
 
 Everything is set from the interface (*Settings* and the docks) and saved in
 `%APPDATA%\obs-lite\settings.json` (on Linux,
-`~/.var/app/io.github._25Dark25.ObsLite/config/obs-lite/settings.json`). Delete that file to go back to the defaults: main display,
+`~/.var/app/io.github._25Dark25.ObsLite/config/obs-lite/settings.json`; on macOS,
+`~/Library/Application Support/obs-lite/settings.json`, with recordings defaulting to `~/Movies`). Delete that file to go back to the defaults: main display,
 cursor captured, desktop audio on, microphone off, 60 fps, native resolution, medium quality,
 output to the *Videos* folder, hotkeys `Ctrl+Alt+R` and `Ctrl+Alt+P`, Obs Lite hidden from capture,
 notifications off, preview on, update check on, 20 s replay buffer.
@@ -278,6 +301,19 @@ Recordings are named after their start time (`2026-10-16 13-45-02.mp4`) and scre
   The key still does what it does in Windows: Caps Lock turns capitals on and off, Alt let go by
   itself selects the menu of the program in front, and Shift can bring up Sticky Keys or Filter
   Keys. On Left Ctrl, push-to-talk turns on about 40 ms late: Obs Lite waits to tell it from AltGr.
+- macOS: modifier-only global hotkeys (Ctrl, Alt, Shift, or Caps Lock alone) are **unsupported**
+  (Carbon `RegisterEventHotKey` requires a non-modifier key, and Obs Lite avoids requiring
+  Accessibility / Input Monitoring permissions for `CGEventTap`). Combination hotkeys such as
+  `Ctrl+Alt+V` or `F13` support press and release for push-to-talk.
+- macOS: per-output-device system audio selection is **unsupported** (`Settings › Audio` lists
+  microphones only; ScreenCaptureKit captures the system mix or per-application audio directly).
+- macOS: auto-update checking (`src/update.rs`) is **unsupported** on macOS.
+- macOS: native notifications (`UNUserNotificationCenter`) require running from the `.app` bundle
+  (they are safely skipped when running an unbundled CLI/Cargo binary).
+- macOS: unsigned development `.app`/`.dmg` artifacts trigger Gatekeeper on first launch unless
+  signed and notarized with Apple Developer ID credentials, and runtime behavior on physical Apple
+  Silicon hardware, physical webcams/microphones, and interactive GUI tray/hotkey flows has not yet
+  been tested on physical machines.
 - Neither the executable nor the installer has an Authenticode signature (they are signed with
   OpenPGP instead), so Windows SmartScreen may warn before running them the first time and the
   installer shows an unknown publisher.
@@ -295,6 +331,29 @@ Recordings are named after their start time (`2026-10-16 13-45-02.mp4`) and scre
   Obs Lite shares the screen again by itself; a recording keeps going, with the picture frozen
   for under a second. COSMIC has no global-shortcuts portal yet, so hotkeys do not work there (the
   status bar says so at start-up).
+
+## macOS
+
+The macOS port implements the shared `crate::platform` interface using native Apple frameworks via
+a compiled Swift static bridge (`native/macos/*.swift`) linked into Rust (`src/mac/*.rs`).
+
+### macOS Feature Status
+
+Status labels below follow strict evidence rules (**Implemented**, **Tested**, **Partially implemented**,
+**Unsupported**, **Not yet tested**):
+
+| Feature | Status | Details & Scope |
+|---|---|---|
+| ScreenCaptureKit Display / Window / Region capture, cursor, hide from capture | **Implemented** + **Tested** | Tested on Intel macOS host (live `--selftest`, region crop, screenshots, `NSWindow.sharingType` + SCK process exclusion). Physical Apple Silicon hardware is **Not yet tested**. |
+| VideoToolbox H.264 (HW-preferred + SW fallback) + AudioToolbox AAC + fMP4 crash recovery | **Implemented** + **Tested** | Tested on Intel macOS host (1080p/4K benchmarks, `--selftest`, synthetic HW/SW VideoToolbox + AAC tests, `moof`/`mdat` crash truncation + `mp4::repair`). |
+| Core Audio Microphone + RNNoise + ScreenCaptureKit System/App Audio | **Implemented** | Unit-tested for Core Audio device enumeration, sample normalization, and `bundleIdentifier` helper matching. Physical microphone/application audio playback and physical Apple Silicon are **Not yet tested** end-to-end. |
+| AVFoundation Camera (`CameraShared` overlay) | **Implemented** | Unit-tested for enumeration safety, `best_mode`, and BGRA stride packing; synthetic webcam overlay tested via `--selftest ... webcam`. Physical webcam hardware is **Not yet tested**. |
+| Replay buffer, Pause/Resume, Screenshots, Live webcam drag/resize | **Implemented** + **Tested** | Tested end-to-end via `--selftest 6 pause 720 replay preview shot region webcam` and unit tests (`a_moved_webcam_leaves_the_screen_behind_it`, `mp4_muxer`). |
+| Carbon Global Hotkeys (`RegisterEventHotKey` press/release) | **Implemented** | Unit-tested for Carbon virtual keycode/modifier mapping and invalid combination reporting. Modifier-only hotkeys (Ctrl/Alt/Shift/Caps Lock alone) are **Unsupported** (`alone() == false`, avoiding `CGEventTap` Input Monitoring/Accessibility requirements). Interactive hotkey trigger tests in GUI are **Not yet tested**. |
+| Per-output-device System Audio selection | **Unsupported** | `InputKind::System` returns an empty device list honestly because ScreenCaptureKit captures the system mix or per-app filter directly rather than targeting a Core Audio output device UID. |
+| Auto-updater (`src/update.rs`) | **Unsupported** | `ObsLite-mac` fork does not consume upstream `25Dark25/ObsLite` Windows/Linux release feeds; update check UI remains Windows-only. |
+| Native Notifications, Flash HUD, Menu Bar / Dock policy, Finder Reveal, Locale/CoreText CJK, Single-Instance | **Implemented** | Locale mapping, CoreText `.ttc` CJK font resolution, and Unix-socket single-instance are **Tested** via unit tests. Bundled `.app` `UNUserNotificationCenter` and interactive GUI tray/`NSPanel` flash HUD are **Not yet tested** interactively. |
+| Universal `.app` + `.dmg` packaging | **Implemented** + **Tested** | Validated with `lipo -info` (`x86_64 arm64`), `otool -arch all -L`, `plutil -lint Info.plist`, and `hdiutil verify`. |
 
 ## Verifying a release
 
@@ -391,6 +450,28 @@ cargo build --release
 It uses the first H.264 encoder that is installed and encodes a test picture: VA-API (Intel/AMD),
 NVENC, x264, then OpenH264.
 
+On macOS (13.0+, Xcode Command Line Tools or Xcode installed), `build.rs` compiles `native/macos/*.swift`
+into a static bridge library automatically:
+
+```sh
+cargo build --locked --release
+./target/release/obs-lite --selftest 5 /tmp/selftest.mp4
+```
+
+To build a universal `.app` and `.dmg` locally from both targets:
+
+```sh
+rustup target add x86_64-apple-darwin aarch64-apple-darwin
+MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --locked --release --target x86_64-apple-darwin
+MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --locked --release --target aarch64-apple-darwin
+icns=$(find target/aarch64-apple-darwin/release/build -name icon.icns | head -n 1)
+packaging/macos/package.sh \
+  --x86_64 target/x86_64-apple-darwin/release/obs-lite \
+  --arm64 target/aarch64-apple-darwin/release/obs-lite \
+  --icns "$icns" \
+  --out-dir dist-macos
+```
+
 `--selftest` records the primary display plus desktop audio through the same pipeline as the app:
 
 ```powershell
@@ -439,10 +520,16 @@ WASAPI desktop + mic + app ─► mixer paced by the same clock (fills silence)
   (`duplication.rs`), canvas, frame queue and encoder
   (`encoder.rs`), Media Foundation (`mf.rs`), WASAPI (`audio.rs`), webcam (`camera.rs`), hotkeys
   (`hotkeys.rs`) and system calls (`sys.rs`).
+- `src/mac/` and `native/macos/`: the macOS side: ScreenCaptureKit capture (`capture.rs`,
+  `capture.swift`), VideoToolbox + AudioToolbox AAC encoder (`encoder.rs`, `encoder.swift`),
+  pure-Rust fragmented MP4 muxer (`mp4_muxer.rs`), Core Audio + ScreenCaptureKit audio (`audio.rs`,
+  `audio_camera.swift`), AVFoundation camera (`camera.rs`), Carbon hotkeys (`hotkeys.rs`,
+  `system.swift`), and OS/AppKit/CoreText/UserNotifications integration (`sys.rs`).
 - `src/hotkeys.rs`: hotkeys as text in the settings; registering them is platform code.
 - `src/config.rs`: settings and their defaults.
 - `packaging/flatpak/`: the Flatpak manifest, desktop entry and AppStream metadata.
-- `build.rs`: draws the icon and embeds it in the executable.
+- `packaging/macos/`: macOS `Info.plist`, `entitlements.plist`, and universal `.app`/`.dmg` packager (`package.sh`).
+- `build.rs`: draws the icon (`icon64.rgba`, `.ico`, `icon256.png`, `icon.icns`) and compiles the macOS Swift static bridge on macOS targets.
 
 ## Privacy
 
