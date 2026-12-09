@@ -1314,4 +1314,300 @@ mod tests {
             std::fs::remove_file(&path).unwrap();
         }
     }
+
+    #[derive(Clone, Copy)]
+    struct BenchRusage {
+        cpu_us: u64,
+        max_rss_bytes: u64,
+    }
+
+    fn read_rusage() -> BenchRusage {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+        // SAFETY: `usage` is valid zero-initialized `libc::rusage` storage.
+        let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
+        assert_eq!(rc, 0, "getrusage(RUSAGE_SELF) failed");
+        // SAFETY: `getrusage` returned 0 and initialized `usage`.
+        let usage = unsafe { usage.assume_init() };
+        let to_us = |tv: libc::timeval| (tv.tv_sec as u64) * 1_000_000 + (tv.tv_usec as u64);
+        BenchRusage {
+            cpu_us: to_us(usage.ru_utime) + to_us(usage.ru_stime),
+            // On macOS/Darwin, `ru_maxrss` is reported in bytes.
+            max_rss_bytes: usage.ru_maxrss.max(0) as u64,
+        }
+    }
+
+    fn parse_mp4_track_durations(bytes: &[u8]) -> (Option<f64>, Option<f64>) {
+        fn iter_boxes(mut slice: &[u8]) -> Vec<([u8; 4], &[u8])> {
+            let mut out = Vec::new();
+            while slice.len() >= 8 {
+                let size32 = u32::from_be_bytes(slice[0..4].try_into().unwrap());
+                let kind: [u8; 4] = slice[4..8].try_into().unwrap();
+                let (size, hdr) = match size32 {
+                    0 => break,
+                    1 => {
+                        if slice.len() < 16 {
+                            break;
+                        }
+                        (
+                            u64::from_be_bytes(slice[8..16].try_into().unwrap()) as usize,
+                            16usize,
+                        )
+                    }
+                    n => (n as usize, 8usize),
+                };
+                if size < hdr || size > slice.len() {
+                    break;
+                }
+                out.push((kind, &slice[hdr..size]));
+                slice = &slice[size..];
+            }
+            out
+        }
+
+        let top = iter_boxes(bytes);
+        assert_eq!(top.first().map(|(k, _)| k), Some(b"ftyp"));
+        assert_eq!(top.last().map(|(k, _)| k), Some(b"moov"));
+        assert!(!top.iter().any(|(k, _)| k == b"moof"));
+
+        let moov = top.iter().find(|(k, _)| k == b"moov").unwrap().1;
+        let mut video_s = None;
+        let mut audio_s = None;
+
+        for (kind, body) in iter_boxes(moov) {
+            if &kind != b"trak" {
+                continue;
+            }
+            let Some((_, mdia)) = iter_boxes(body).into_iter().find(|(k, _)| k == b"mdia") else {
+                continue;
+            };
+            let mdia_boxes = iter_boxes(mdia);
+            let handler = mdia_boxes
+                .iter()
+                .find(|(k, _)| k == b"hdlr")
+                .and_then(|(_, b)| b.get(8..12));
+            let mdhd = mdia_boxes
+                .iter()
+                .find(|(k, _)| k == b"mdhd")
+                .map(|(_, b)| *b);
+            let (Some(handler), Some(mdhd)) = (handler, mdhd) else {
+                continue;
+            };
+            let dur_secs = match mdhd.first() {
+                Some(0) if mdhd.len() >= 20 => {
+                    let timescale = u32::from_be_bytes(mdhd[12..16].try_into().unwrap());
+                    let duration = u32::from_be_bytes(mdhd[16..20].try_into().unwrap());
+                    f64::from(duration) / f64::from(timescale.max(1))
+                }
+                Some(1) if mdhd.len() >= 32 => {
+                    let timescale = u32::from_be_bytes(mdhd[20..24].try_into().unwrap());
+                    let duration = u64::from_be_bytes(mdhd[24..32].try_into().unwrap());
+                    duration as f64 / f64::from(timescale.max(1))
+                }
+                _ => continue,
+            };
+            if handler == b"vide" {
+                video_s = Some(dur_secs);
+            } else if handler == b"soun" {
+                audio_s = Some(dur_secs);
+            }
+        }
+
+        (video_s, audio_s)
+    }
+
+    struct BenchCleanup(PathBuf);
+    impl Drop for BenchCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_1080p_and_4k_profiles() {
+        const DURATION_SECS: u32 = 3;
+        let profiles = [
+            ("1080p30", 1920u32, 1080u32, 30u32),
+            ("1080p60", 1920u32, 1080u32, 60u32),
+            ("4K30", 3840u32, 2160u32, 30u32),
+            ("4K60", 3840u32, 2160u32, 60u32),
+        ];
+
+        // Precompute 1 second of 48 kHz stereo S16LE 440 Hz sine wave PCM.
+        let mut sine_1s = Vec::with_capacity(48_000 * 4);
+        for n in 0..48_000usize {
+            let s = ((n as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 8000.0) as i16;
+            sine_1s.extend_from_slice(&s.to_le_bytes());
+            sine_1s.extend_from_slice(&s.to_le_bytes());
+        }
+
+        println!(
+            "\n=== VideoToolbox + AudioToolbox + Mp4 Benchmark ({DURATION_SECS}s real-time cadence per profile) ==="
+        );
+
+        for (label, w, h, fps) in profiles {
+            let path = temp_mp4(&format!("bench-{label}"));
+            let _cleanup = BenchCleanup(path.clone());
+            let _ = std::fs::remove_file(&path);
+
+            let bitrate = crate::config::Quality::Medium.bitrate(w, h, fps);
+            let stride = w as usize * 4;
+            let mut frame = vec![0u8; stride * h as usize];
+            for y in 0..h as usize {
+                let b = ((y * 255) / h as usize) as u8;
+                let row = &mut frame[y * stride..(y + 1) * stride];
+                for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    px[0] = b;
+                    px[1] = ((x * 255) / w as usize) as u8;
+                    px[2] = 40;
+                    px[3] = 255;
+                }
+            }
+
+            let samples_per_frame = 48_000 / fps as usize;
+            let bytes_per_audio_tick = samples_per_frame * 4;
+            let total_frames = fps * DURATION_SECS;
+
+            let clock = Arc::new(Clock::new());
+            let started = Arc::new(AtomicBool::new(false));
+            let outputs = Arc::new(Mutex::new(Outputs::default()));
+            outputs.lock().unwrap().start_file(path.clone());
+
+            let usage_before = read_rusage();
+            let total_wall_start = Instant::now();
+
+            let enc = Encoder::new(
+                EncoderSettings {
+                    origin: None,
+                    input: (w, h),
+                    output: (w, h),
+                    fps,
+                    bitrate,
+                    audio: true,
+                    overlay: None,
+                },
+                clock,
+                started.clone(),
+                outputs.clone(),
+            )
+            .unwrap();
+            let encoder_name = enc.name().to_owned();
+
+            let mut push_sum_us = 0u128;
+            let mut push_max_us = 0u128;
+            let mut interval_sum_us = 0u128;
+            let mut interval_max_us = 0u128;
+            let mut interval_count = 0u64;
+
+            let loop_start = Instant::now();
+            let mut last_submit: Option<Instant> = None;
+            let mut audio_byte_cursor = 0usize;
+
+            for i in 0..total_frames {
+                // Fast moving visual bar so every frame has real inter-frame motion.
+                let band_h = 64usize.min(h as usize);
+                let band_y =
+                    ((i as usize * 23) % (h as usize - band_h + 1)).min(h as usize - band_h);
+                let color: [u8; 4] = [
+                    ((i * 19) & 0xFF) as u8,
+                    ((i * 47 + 80) & 0xFF) as u8,
+                    ((i * 97 + 160) & 0xFF) as u8,
+                    255,
+                ];
+                for y in band_y..band_y + band_h {
+                    let row = &mut frame[y * stride..(y + 1) * stride];
+                    for px in row.as_chunks_mut::<4>().0 {
+                        *px = color;
+                    }
+                }
+
+                let now_submit = Instant::now();
+                if let Some(prev) = last_submit {
+                    let iv = now_submit.duration_since(prev).as_micros();
+                    interval_sum_us += iv;
+                    interval_max_us = interval_max_us.max(iv);
+                    interval_count += 1;
+                }
+                last_submit = Some(now_submit);
+
+                let push_start = Instant::now();
+                enc.push_frame(&FrameRef {
+                    data: &frame,
+                    size: (w, h),
+                    stride,
+                });
+                let push_us = push_start.elapsed().as_micros();
+                push_sum_us += push_us;
+                push_max_us = push_max_us.max(push_us);
+
+                let end_cursor = audio_byte_cursor + bytes_per_audio_tick;
+                let pcm = if end_cursor <= sine_1s.len() {
+                    sine_1s[audio_byte_cursor..end_cursor].to_vec()
+                } else {
+                    let first = &sine_1s[audio_byte_cursor..];
+                    let rem = end_cursor - sine_1s.len();
+                    let mut v = Vec::with_capacity(bytes_per_audio_tick);
+                    v.extend_from_slice(first);
+                    v.extend_from_slice(&sine_1s[..rem]);
+                    v
+                };
+                audio_byte_cursor = end_cursor % sine_1s.len();
+                enc.push_audio(pcm);
+
+                let next_deadline = loop_start
+                    + Duration::from_nanos(u64::from(i + 1) * 1_000_000_000 / u64::from(fps));
+                if let Some(wait) = next_deadline.checked_duration_since(Instant::now()) {
+                    thread::sleep(wait);
+                }
+            }
+
+            let (encoded, lagged) = enc.stats();
+            let err = outputs.lock().unwrap().encoder_error().map(str::to_owned);
+            let pending = enc.finish().expect("recording file should exist");
+            let saved = pending.finish().expect("finalizing MP4 should succeed");
+            assert_eq!(saved, path);
+            assert!(err.is_none(), "{label}: encoder error: {err:?}");
+
+            let wall_us = total_wall_start.elapsed().as_micros().max(1);
+            let usage_after = read_rusage();
+            let cpu_us = usage_after.cpu_us.saturating_sub(usage_before.cpu_us);
+            let cpu_pct_one_core = (cpu_us as f64 / wall_us as f64) * 100.0;
+            let peak_rss_mb = usage_after.max_rss_bytes as f64 / (1024.0 * 1024.0);
+
+            assert!(
+                !crate::mp4::repair(&path).unwrap(),
+                "{label}: finalized MP4 must already be regular"
+            );
+
+            let bytes = std::fs::read(&path).unwrap();
+            let file_mb = bytes.len() as f64 / (1024.0 * 1024.0);
+            let (video_s, audio_s) = parse_mp4_track_durations(&bytes);
+            let video_s = video_s.expect("missing video mdhd duration");
+            let audio_s = audio_s.expect("missing audio mdhd duration");
+            let av_delta_ms = (video_s - audio_s).abs() * 1000.0;
+
+            let push_avg_ms = (push_sum_us as f64 / f64::from(total_frames)) / 1000.0;
+            let push_max_ms = push_max_us as f64 / 1000.0;
+            let iv_avg_ms = (interval_sum_us as f64 / interval_count.max(1) as f64) / 1000.0;
+            let iv_max_ms = interval_max_us as f64 / 1000.0;
+
+            assert!(encoded > 0, "{label}: expected encoded > 0");
+            println!(
+                "[{label}] {w}x{h}@{fps} ({:.1} Mbps) | encoder=\"{encoder_name}\" | encoded={encoded} lagged={lagged} | wall={:.3}s | cpu={:.2}% of 1 core ({:.3}s) | peak_rss={:.2} MB | push_frame avg/max={:.3}/{:.3} ms | cadence avg/max={:.3}/{:.3} ms | mp4_size={:.2} MB | video={:.3}s audio={:.3}s av_delta={:.2} ms",
+                f64::from(bitrate) / 1_000_000.0,
+                wall_us as f64 / 1_000_000.0,
+                cpu_pct_one_core,
+                cpu_us as f64 / 1_000_000.0,
+                peak_rss_mb,
+                push_avg_ms,
+                push_max_ms,
+                iv_avg_ms,
+                iv_max_ms,
+                file_mb,
+                video_s,
+                audio_s,
+                av_delta_ms,
+            );
+        }
+    }
 }

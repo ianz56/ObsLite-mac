@@ -35,12 +35,12 @@ jobs:
         env:
           TOOLCHAIN: ${{ matrix.toolchain }}
         run: |
-          rustup toolchain install "$TOOLCHAIN" --profile minimal --component clippy rustfmt
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --component clippy --component rustfmt
           rustup default "$TOOLCHAIN"
           rustc -Vv
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Format check (macOS)
-        run: rustfmt --edition 2024 --check src/mac/*.rs
+        run: rustfmt --edition 2024 --check src/mac/*.rs tests/*.rs
       - name: Test
         run: cargo test --locked
       - name: Clippy
