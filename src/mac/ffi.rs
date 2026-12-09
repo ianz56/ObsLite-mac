@@ -145,6 +145,13 @@ unsafe extern "C" {
         force_key: bool,
         err_out: *mut *mut c_char,
     ) -> bool;
+    pub fn obs_mac_vt_repeat_last(
+        handle: *mut c_void,
+        pts_100ns: i64,
+        dur_100ns: i64,
+        force_key: bool,
+        err_out: *mut *mut c_char,
+    ) -> bool;
     pub fn obs_mac_vt_flush(handle: *mut c_void, err_out: *mut *mut c_char) -> bool;
     pub fn obs_mac_vt_destroy(handle: *mut c_void);
 

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use super::ffi::{
     obs_mac_aac_create, obs_mac_aac_destroy, obs_mac_aac_encode_s16, obs_mac_aac_flush,
     obs_mac_free_bytes, obs_mac_free_string, obs_mac_vt_create, obs_mac_vt_destroy,
-    obs_mac_vt_encode_bgra, obs_mac_vt_flush,
+    obs_mac_vt_encode_bgra, obs_mac_vt_flush, obs_mac_vt_repeat_last,
 };
 use super::mp4_muxer::{MediaFormat, Mp4};
 use crate::audio::{CHANNELS, SAMPLE_RATE};
@@ -72,13 +72,17 @@ impl CanvasOverlay {
 struct CanvasState {
     pixels: Vec<u8>,
     overlay: Option<CanvasOverlay>,
+    generation: u64,
+    dirty: bool,
+    published: Option<(u64, Arc<Vec<u8>>)>,
 }
 
 struct VideoFrameJob {
     pts_100ns: i64,
     dur_100ns: i64,
     force_key: bool,
-    bgra: Vec<u8>,
+    generation: u64,
+    bgra: Arc<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -227,6 +231,9 @@ impl Encoder {
             canvas: Mutex::new(CanvasState {
                 pixels: vec![0u8; canvas_bytes],
                 overlay: None,
+                generation: 0,
+                dirty: false,
+                published: None,
             }),
             ready: AtomicBool::new(false),
             clock: clock.clone(),
@@ -369,11 +376,19 @@ impl Encoder {
         }
 
         let canvas_w = self.input.0;
-        let CanvasState { pixels, overlay } = &mut *canvas;
+        let CanvasState {
+            pixels,
+            overlay,
+            generation,
+            dirty,
+            ..
+        } = &mut *canvas;
         if let Some(ov) = overlay.as_mut() {
             ov.save_under(pixels, canvas_w);
             paste_rect_to_canvas(pixels, canvas_w, ov.rect, &ov.picture);
         }
+        *generation = generation.wrapping_add(1).max(1);
+        *dirty = true;
         drop(canvas);
 
         self.inner.ready.store(true, Ordering::Release);
@@ -394,9 +409,19 @@ impl Encoder {
 
     pub fn clear_overlay(&self) {
         let mut canvas = self.inner.canvas.lock().unwrap();
-        let CanvasState { pixels, overlay } = &mut *canvas;
+        let CanvasState {
+            pixels,
+            overlay,
+            generation,
+            dirty,
+            ..
+        } = &mut *canvas;
         if let Some(old) = overlay.take() {
             old.restore_under(pixels, self.input.0);
+            if old.saved {
+                *generation = generation.wrapping_add(1).max(1);
+                *dirty = true;
+            }
         }
     }
 
@@ -414,6 +439,9 @@ impl Encoder {
         let CanvasState {
             pixels: canvas_pixels,
             overlay,
+            generation,
+            dirty,
+            ..
         } = &mut *canvas;
         update_overlay(
             canvas_pixels,
@@ -423,6 +451,10 @@ impl Encoder {
             rect,
             &pixels[..expected],
         );
+        if ready {
+            *generation = generation.wrapping_add(1).max(1);
+            *dirty = true;
+        }
     }
 
     pub fn push_audio(&self, pcm: Vec<u8>) {
@@ -633,11 +665,23 @@ fn produce_frames(inner: &Inner) {
     let fps = inner.fps;
     let frame_bytes = inner.input.0 as usize * inner.input.1 as usize * 4;
     let mut n = 0u64;
+    let mut synced_first = false;
 
     while !inner.stop.load(Ordering::Acquire) {
+        if !inner.ready.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+
         let now = inner.clock.elapsed();
+        let current = (now.as_nanos() * u128::from(fps) / 1_000_000_000) as u64;
+        if !synced_first {
+            n = current;
+            synced_first = true;
+        }
+
         let due = Duration::from_nanos(n * 1_000_000_000 / fps);
-        if !inner.ready.load(Ordering::Acquire) || now < due {
+        if now < due {
             thread::sleep(
                 due.saturating_sub(now)
                     .clamp(Duration::from_millis(1), Duration::from_millis(5)),
@@ -645,7 +689,6 @@ fn produce_frames(inner: &Inner) {
             continue;
         }
 
-        let current = (now.as_nanos() * u128::from(fps) / 1_000_000_000) as u64;
         if current > n + 1 {
             inner.lagged.fetch_add(current - n, Ordering::Relaxed);
             n = current;
@@ -657,19 +700,30 @@ fn produce_frames(inner: &Inner) {
             continue;
         }
 
-        let mut buf = inner
-            .scratch_pool
-            .lock()
-            .unwrap()
-            .pop()
-            .unwrap_or_else(|| vec![0u8; frame_bytes]);
-        if buf.len() != frame_bytes {
-            buf.resize(frame_bytes, 0);
-        }
-        {
-            let canvas = inner.canvas.lock().unwrap();
-            buf.copy_from_slice(&canvas.pixels);
-        }
+        let (generation, bgra) = {
+            let mut canvas = inner.canvas.lock().unwrap();
+            if !canvas.dirty
+                && let Some((published_gen, ref arc)) = canvas.published
+            {
+                (published_gen, arc.clone())
+            } else {
+                let mut buf = canvas
+                    .published
+                    .take()
+                    .and_then(|(_, old_arc)| Arc::try_unwrap(old_arc).ok())
+                    .or_else(|| inner.scratch_pool.lock().unwrap().pop())
+                    .unwrap_or_else(|| vec![0u8; frame_bytes]);
+                if buf.len() != frame_bytes {
+                    buf.resize(frame_bytes, 0);
+                }
+                buf.copy_from_slice(&canvas.pixels);
+                let g = canvas.generation.max(1);
+                let arc = Arc::new(buf);
+                canvas.published = Some((g, arc.clone()));
+                canvas.dirty = false;
+                (g, arc)
+            }
+        };
 
         let force_key = inner.output.lock().unwrap().take_keyframe_request();
         let pts_100ns = n as i64 * TICKS_PER_SECOND / fps as i64;
@@ -686,7 +740,8 @@ fn produce_frames(inner: &Inner) {
                 pts_100ns,
                 dur_100ns,
                 force_key,
-                bgra: buf,
+                generation,
+                bgra,
             });
             inner.video_cv.notify_one();
         }
@@ -697,6 +752,7 @@ fn produce_frames(inner: &Inner) {
 
 fn encode_video(inner: &Inner, vt: VtSession) {
     let stride = inner.input.0 as usize * 4;
+    let mut last_gen: u64 = 0;
     loop {
         let job = {
             let mut vq = inner.video_queue.lock().unwrap();
@@ -708,25 +764,45 @@ fn encode_video(inner: &Inner, vt: VtSession) {
         let Some(job) = job else { break };
 
         let mut err_ptr: *mut c_char = std::ptr::null_mut();
-        // SAFETY: `vt.handle` is a valid VideoToolbox handle owned exclusively by this thread,
-        // and `job.bgra` has `input.1 * stride` valid bytes.
-        let ok = unsafe {
-            obs_mac_vt_encode_bgra(
-                vt.handle,
-                job.bgra.as_ptr(),
-                stride,
-                job.pts_100ns,
-                job.dur_100ns,
-                job.force_key,
-                &mut err_ptr,
-            )
+        let ok = if job.generation == last_gen && last_gen != 0 {
+            // SAFETY: `vt.handle` is a valid VideoToolbox handle owned exclusively by this thread,
+            // and `obs_mac_vt_encode_bgra` already succeeded for `last_gen`.
+            unsafe {
+                obs_mac_vt_repeat_last(
+                    vt.handle,
+                    job.pts_100ns,
+                    job.dur_100ns,
+                    job.force_key,
+                    &mut err_ptr,
+                )
+            }
+        } else {
+            // SAFETY: `vt.handle` is a valid VideoToolbox handle owned exclusively by this thread,
+            // and `job.bgra` has `input.1 * stride` valid bytes.
+            let encoded_ok = unsafe {
+                obs_mac_vt_encode_bgra(
+                    vt.handle,
+                    job.bgra.as_ptr(),
+                    stride,
+                    job.pts_100ns,
+                    job.dur_100ns,
+                    job.force_key,
+                    &mut err_ptr,
+                )
+            };
+            if encoded_ok {
+                last_gen = job.generation;
+            }
+            encoded_ok
         };
-        {
+
+        if let Ok(reclaimed) = Arc::try_unwrap(job.bgra) {
             let mut pool = inner.scratch_pool.lock().unwrap();
             if pool.len() < SCRATCH_POOL_MAX {
-                pool.push(job.bgra);
+                pool.push(reclaimed);
             }
         }
+
         if !ok {
             saturating_sub_atomic(&inner.in_flight);
             let msg = unsafe { take_c_string(err_ptr) }
@@ -1159,5 +1235,83 @@ mod tests {
         enc.finish().unwrap().finish().unwrap();
         assert!(!crate::mp4::repair(&path).unwrap());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn repeated_start_stop_cycles_clean_up_and_produce_valid_mp4s() {
+        let frame = [42u8, 120, 200, 255].repeat(320 * 240);
+        let pcm = vec![0u8; 1600 * 4];
+
+        for cycle in 0..5 {
+            let path = temp_mp4(&format!("cycle-{cycle}"));
+            let clock = Arc::new(Clock::new());
+            let started = Arc::new(AtomicBool::new(false));
+            let outputs = Arc::new(Mutex::new(Outputs::default()));
+            outputs.lock().unwrap().start_file(path.clone());
+
+            let enc = Encoder::new(
+                EncoderSettings {
+                    origin: None,
+                    input: (320, 240),
+                    output: (320, 240),
+                    fps: 30,
+                    bitrate: 1_000_000,
+                    audio: true,
+                    overlay: None,
+                },
+                clock,
+                started.clone(),
+                outputs.clone(),
+            )
+            .unwrap();
+            assert!(started.load(Ordering::Acquire));
+
+            // Push one frame and let static-frame repeat path drive subsequent ticks.
+            enc.push_frame(&FrameRef {
+                data: &frame,
+                size: (320, 240),
+                stride: 320 * 4,
+            });
+            for _ in 0..6 {
+                enc.push_audio(pcm.clone());
+                thread::sleep(Duration::from_millis(35));
+            }
+
+            for _ in 0..50 {
+                if enc.stats().0 >= 2 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            let (encoded, _) = enc.stats();
+            assert!(
+                encoded >= 2,
+                "cycle {cycle}: expected repeated static frames to encode (encoded={encoded}, err={:?})",
+                outputs.lock().unwrap().encoder_error()
+            );
+
+            let saved = enc.finish().unwrap().finish().unwrap();
+            assert_eq!(saved, path);
+
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(&bytes[4..8], b"ftyp", "cycle {cycle}: missing ftyp");
+            assert!(
+                bytes.windows(4).any(|w| w == b"moov"),
+                "cycle {cycle}: missing moov"
+            );
+            assert!(
+                bytes.windows(4).any(|w| w == b"avcC"),
+                "cycle {cycle}: missing avcC"
+            );
+            assert!(
+                bytes.windows(4).any(|w| w == b"esds"),
+                "cycle {cycle}: missing esds"
+            );
+            assert!(
+                !crate::mp4::repair(&path).unwrap(),
+                "cycle {cycle}: should be regular MP4"
+            );
+            std::fs::remove_file(&path).unwrap();
+        }
     }
 }

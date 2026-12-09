@@ -1,7 +1,7 @@
 //! Carbon `RegisterEventHotKey` global hotkeys on macOS.
 
 use std::collections::HashMap;
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{CStr, c_char, c_void};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui::Key;

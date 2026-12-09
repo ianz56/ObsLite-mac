@@ -52,6 +52,7 @@ private final class VTEncoderState {
     var inPool: CVPixelBufferPool?
     var outPool: CVPixelBufferPool?
     var transferSession: VTPixelTransferSession?
+    var lastEncodeBuffer: CVPixelBuffer?
 
     var firstFrameSent: Bool = false
     let lock = NSLock()
@@ -205,6 +206,7 @@ private final class VTEncoderState {
     }
 
     func fallbackToSoftware() -> Bool {
+        lastEncodeBuffer = nil
         if let oldSession = session {
             VTCompressionSessionCompleteFrames(oldSession, untilPresentationTimeStamp: .invalid)
             VTCompressionSessionInvalidate(oldSession)
@@ -511,6 +513,65 @@ public func obs_mac_vt_encode_bgra(
         encodeBuffer = srcBuffer
     }
 
+    return encodePixelBuffer(
+        state,
+        encodeBuffer,
+        pts100ns: pts100ns,
+        dur100ns: dur100ns,
+        forceKey: forceKey,
+        errOut: errOut
+    )
+}
+
+@_cdecl("obs_mac_vt_repeat_last")
+public func obs_mac_vt_repeat_last(
+    _ handle: UnsafeMutableRawPointer?,
+    _ pts100ns: Int64,
+    _ dur100ns: Int64,
+    _ forceKey: Bool,
+    _ errOut: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> Bool {
+    guard let handle else {
+        obsMacSetError(errOut, "Invalid VideoToolbox repeat arguments")
+        return false
+    }
+    let state = Unmanaged<VTEncoderState>.fromOpaque(handle).takeUnretainedValue()
+    guard let encodeBuffer = state.lastEncodeBuffer else {
+        obsMacSetError(errOut, "VideoToolbox repeat requested before first encoded frame")
+        return false
+    }
+    return encodePixelBuffer(
+        state,
+        encodeBuffer,
+        pts100ns: pts100ns,
+        dur100ns: dur100ns,
+        forceKey: forceKey,
+        errOut: errOut
+    )
+}
+
+private func encodePixelBuffer(
+    _ state: VTEncoderState,
+    _ encodeBuffer: CVPixelBuffer,
+    pts100ns: Int64,
+    dur100ns: Int64,
+    forceKey: Bool,
+    errOut: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> Bool {
+    state.lock.lock()
+    let prevCbErr = state.callbackError
+    let emitted = state.hasEmittedPacket
+    state.lock.unlock()
+
+    if prevCbErr != noErr {
+        if !emitted && state.isHardware && state.fallbackToSoftware() {
+            // Transparently recovered from async first-frame HW failure.
+        } else {
+            obsMacSetError(errOut, "VideoToolbox encode callback failed (OSStatus \(prevCbErr))")
+            return false
+        }
+    }
+
     guard var session = state.session else {
         obsMacSetError(errOut, "VideoToolbox compression session is missing")
         return false
@@ -554,6 +615,7 @@ public func obs_mac_vt_encode_bgra(
         obsMacSetError(errOut, "VTCompressionSessionEncodeFrame failed (OSStatus \(encodeStatus))")
         return false
     }
+    state.lastEncodeBuffer = encodeBuffer
     return true
 }
 
@@ -605,6 +667,7 @@ public func obs_mac_vt_destroy(_ handle: UnsafeMutableRawPointer?) {
         VTPixelTransferSessionInvalidate(xfer)
         state.transferSession = nil
     }
+    state.lastEncodeBuffer = nil
     state.inPool = nil
     state.outPool = nil
 

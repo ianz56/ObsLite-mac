@@ -151,6 +151,13 @@ bool obs_mac_vt_encode_bgra(
     bool force_key,
     char** err_out
 );
+bool obs_mac_vt_repeat_last(
+    void* handle,
+    int64_t pts_100ns,
+    int64_t dur_100ns,
+    bool force_key,
+    char** err_out
+);
 bool obs_mac_vt_flush(void* handle, char** err_out);
 void obs_mac_vt_destroy(void* handle);
 
