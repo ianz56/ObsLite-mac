@@ -182,21 +182,24 @@ struct CallbackState {
 }
 
 unsafe extern "C" fn hotkey_event_cb(ctx: *mut c_void, hotkey_id: u32, down: bool) {
-    if ctx.is_null() {
-        return;
-    }
-    // SAFETY: `ctx` points to a live `CallbackState` boxed in `GlobalHotkeys::new`;
-    // `Drop` destroys the Carbon handler before freeing `CallbackState`.
-    let state = unsafe { &*(ctx as *const CallbackState) };
-    let index = state
-        .bound
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&hotkey_id)
-        .copied();
-    if let Some(index) = index {
-        (state.on_key)(index, down);
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if ctx.is_null() {
+            return;
+        }
+        // SAFETY: `ctx` points to a live `CallbackState` boxed in `GlobalHotkeys::new`;
+        // `Drop` destroys the Carbon handler while synchronized with active callbacks before
+        // freeing `CallbackState`.
+        let state = unsafe { &*(ctx as *const CallbackState) };
+        let index = state
+            .bound
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&hotkey_id)
+            .copied();
+        if let Some(index) = index {
+            (state.on_key)(index, down);
+        }
+    }));
 }
 
 pub struct GlobalHotkeys {

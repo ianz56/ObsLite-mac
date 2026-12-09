@@ -34,17 +34,19 @@ unsafe extern "C" fn on_camera_device(
     unique_id: *const c_char,
     name: *const c_char,
 ) {
-    if ctx.is_null() || unique_id.is_null() || name.is_null() {
-        return;
-    }
-    // SAFETY: `ctx` is a valid `&mut Vec<CameraDevice>` passed into `obs_mac_list_cameras`, and
-    // `unique_id` / `name` are valid NUL-terminated UTF-8 strings for the duration of this call.
-    unsafe {
-        let devices = &mut *ctx.cast::<Vec<CameraDevice>>();
-        let id = CStr::from_ptr(unique_id).to_string_lossy().into_owned();
-        let name = CStr::from_ptr(name).to_string_lossy().into_owned();
-        devices.push(CameraDevice { id, name });
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if ctx.is_null() || unique_id.is_null() || name.is_null() {
+            return;
+        }
+        // SAFETY: `ctx` is a valid `&mut Vec<CameraDevice>` passed into `obs_mac_list_cameras`, and
+        // `unique_id` / `name` are valid NUL-terminated UTF-8 strings for the duration of this call.
+        unsafe {
+            let devices = &mut *ctx.cast::<Vec<CameraDevice>>();
+            let id = CStr::from_ptr(unique_id).to_string_lossy().into_owned();
+            let name = CStr::from_ptr(name).to_string_lossy().into_owned();
+            devices.push(CameraDevice { id, name });
+        }
+    }));
 }
 
 /// Shared callback context kept alive until `obs_mac_camera_stop` returns and drains all callbacks.
@@ -79,14 +81,16 @@ impl Drop for CameraStreamGuard {
 }
 
 unsafe extern "C" fn on_camera_opened(ctx: *mut c_void) {
-    if ctx.is_null() {
-        return;
-    }
-    // SAFETY: `ctx` remains valid until `obs_mac_camera_stop` returns.
-    unsafe {
-        let state = &*ctx.cast::<CameraCallbackState>();
-        (*state.shared).set_opened();
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if ctx.is_null() {
+            return;
+        }
+        // SAFETY: `ctx` remains valid until `obs_mac_camera_stop` returns.
+        unsafe {
+            let state = &*ctx.cast::<CameraCallbackState>();
+            (*state.shared).set_opened();
+        }
+    }));
 }
 
 unsafe extern "C" fn on_camera_frame(
@@ -96,64 +100,68 @@ unsafe extern "C" fn on_camera_frame(
     width: u32,
     height: u32,
 ) {
-    if ctx.is_null() || bgra_ptr.is_null() || width == 0 || height == 0 {
-        return;
-    }
-    // SAFETY: `ctx` remains valid until `obs_mac_camera_stop` returns and drains `sampleQueue`.
-    let state = unsafe { &*ctx.cast::<CameraCallbackState>() };
-    // SAFETY: `state.shared` outlives the capture stream.
-    let shared = unsafe { &*state.shared };
-    if shared.stopped() {
-        return;
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if ctx.is_null() || bgra_ptr.is_null() || width == 0 || height == 0 {
+            return;
+        }
+        // SAFETY: `ctx` remains valid until `obs_mac_camera_stop` returns and drains `sampleQueue`.
+        let state = unsafe { &*ctx.cast::<CameraCallbackState>() };
+        // SAFETY: `state.shared` outlives the capture stream.
+        let shared = unsafe { &*state.shared };
+        if shared.stopped() {
+            return;
+        }
 
-    let Some(row_bytes) = (width as usize).checked_mul(4) else {
-        return;
-    };
-    let Some(span) = stride.checked_mul((height as usize).saturating_sub(1)) else {
-        return;
-    };
-    let Some(needed_bytes) = span.checked_add(row_bytes) else {
-        return;
-    };
-    if stride < row_bytes {
-        return;
-    }
+        let Some(row_bytes) = (width as usize).checked_mul(4) else {
+            return;
+        };
+        let Some(span) = stride.checked_mul((height as usize).saturating_sub(1)) else {
+            return;
+        };
+        let Some(needed_bytes) = span.checked_add(row_bytes) else {
+            return;
+        };
+        if stride < row_bytes {
+            return;
+        }
 
-    // SAFETY: `CVPixelBuffer` base address is locked for reading in Swift for the duration of this
-    // callback and contains at least `stride * (height - 1) + width * 4` bytes.
-    let raw = unsafe { std::slice::from_raw_parts(bgra_ptr, needed_bytes) };
-    let Some(bgra) = pack_bgra(raw, stride, width, height) else {
-        return;
-    };
+        // SAFETY: `CVPixelBuffer` base address is locked for reading in Swift for the duration of this
+        // callback and contains at least `stride * (height - 1) + width * 4` bytes.
+        let raw = unsafe { std::slice::from_raw_parts(bgra_ptr, needed_bytes) };
+        let Some(bgra) = pack_bgra(raw, stride, width, height) else {
+            return;
+        };
 
-    shared.deliver(
-        CameraFrame {
-            width,
-            height,
-            bgra,
-        },
-        state.repaint.as_ref(),
-    );
+        shared.deliver(
+            CameraFrame {
+                width,
+                height,
+                bgra,
+            },
+            state.repaint.as_ref(),
+        );
+    }));
 }
 
 unsafe extern "C" fn on_camera_ended(ctx: *mut c_void, error_nullable: *const c_char) {
-    if ctx.is_null() {
-        return;
-    }
-    // SAFETY: `ctx` remains valid until `obs_mac_camera_stop` returns; `error_nullable` is null or
-    // a valid NUL-terminated UTF-8 string for the duration of this callback.
-    unsafe {
-        let state = &*ctx.cast::<CameraCallbackState>();
-        let msg = (!error_nullable.is_null()).then(|| {
-            CStr::from_ptr(error_nullable)
-                .to_string_lossy()
-                .into_owned()
-        });
-        if let Ok(mut ended) = state.ended.lock() {
-            *ended = Some(msg);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if ctx.is_null() {
+            return;
         }
-    }
+        // SAFETY: `ctx` remains valid until `obs_mac_camera_stop` returns; `error_nullable` is null or
+        // a valid NUL-terminated UTF-8 string for the duration of this callback.
+        unsafe {
+            let state = &*ctx.cast::<CameraCallbackState>();
+            let msg = (!error_nullable.is_null()).then(|| {
+                CStr::from_ptr(error_nullable)
+                    .to_string_lossy()
+                    .into_owned()
+            });
+            if let Ok(mut ended) = state.ended.lock() {
+                *ended = Some(msg);
+            }
+        }
+    }));
 }
 
 /// Captures frames from `device` until `shared.stopped()` returns true.

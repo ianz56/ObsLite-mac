@@ -698,13 +698,21 @@ public func obs_mac_sc_start(
 
     if semaphore.wait(timeout: .now() + 5.0) == .timedOut {
         _ = session.markStopped()
-        stream.stopCapture { _ in }
+        let stopSem = DispatchSemaphore(value: 0)
+        obsMacSckEnumQueue.async {
+            stream.stopCapture { _ in
+                stopSem.signal()
+            }
+        }
+        _ = stopSem.wait(timeout: .now() + 1.0)
+        session.captureQueue.sync {}
         obsMacSetError(errOut, "Timed out starting ScreenCaptureKit stream")
         return nil
     }
 
     if let error = startBox.error {
         _ = session.markStopped()
+        session.captureQueue.sync {}
         obsMacSetError(errOut, error.localizedDescription)
         return nil
     }

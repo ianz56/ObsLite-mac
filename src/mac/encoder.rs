@@ -352,11 +352,13 @@ impl Encoder {
                 if copy_w < cw || copy_h < ch {
                     fill_black_bgra(&mut canvas.pixels);
                 }
-                for y in 0..copy_h {
-                    let src_start = (oy as usize + y) * frame.stride + ox as usize * 4;
-                    let dst_start = y * cw * 4;
-                    canvas.pixels[dst_start..dst_start + copy_w * 4]
-                        .copy_from_slice(&frame.data[src_start..src_start + copy_w * 4]);
+                if copy_w > 0 && copy_h > 0 {
+                    for y in 0..copy_h {
+                        let src_start = (oy as usize + y) * frame.stride + ox as usize * 4;
+                        let dst_start = y * cw * 4;
+                        canvas.pixels[dst_start..dst_start + copy_w * 4]
+                            .copy_from_slice(&frame.data[src_start..src_start + copy_w * 4]);
+                    }
                 }
             }
             Placement::Scale => {
@@ -944,45 +946,47 @@ unsafe extern "C" fn vt_packet_cb(
     avcc_nullable: *const u8,
     avcc_len: usize,
 ) {
-    if ctx.is_null() {
-        return;
-    }
-    // SAFETY: `ctx` is a valid `VtCallbackCtx` alive until after `obs_mac_vt_destroy`.
-    let cb = unsafe { &*(ctx as *const VtCallbackCtx) };
-    saturating_sub_atomic(&cb.in_flight);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if ctx.is_null() {
+            return;
+        }
+        // SAFETY: `ctx` is a valid `VtCallbackCtx` alive until after `obs_mac_vt_destroy`.
+        let cb = unsafe { &*(ctx as *const VtCallbackCtx) };
+        saturating_sub_atomic(&cb.in_flight);
 
-    if data.is_null() || len == 0 {
-        return;
-    }
-    if !avcc_nullable.is_null() && avcc_len > 0 {
-        // SAFETY: `avcc_nullable` points to `avcc_len` valid bytes for the callback duration.
-        let avcc = unsafe { std::slice::from_raw_parts(avcc_nullable, avcc_len) }.to_vec();
-        *cb.avcc.lock().unwrap() = Some(avcc);
-    }
+        if data.is_null() || len == 0 {
+            return;
+        }
+        if !avcc_nullable.is_null() && avcc_len > 0 {
+            // SAFETY: `avcc_nullable` points to `avcc_len` valid bytes for the callback duration.
+            let avcc = unsafe { std::slice::from_raw_parts(avcc_nullable, avcc_len) }.to_vec();
+            *cb.avcc.lock().unwrap() = Some(avcc);
+        }
 
-    // SAFETY: `data` points to `len` valid bytes for the callback duration.
-    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
-    let packet = Packet {
-        data: Arc::from(bytes),
-        time: pts_100ns,
-        duration: dur_100ns,
-        key: is_key,
-    };
+        // SAFETY: `data` points to `len` valid bytes for the callback duration.
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+        let packet = Packet {
+            data: Arc::from(bytes),
+            time: pts_100ns,
+            duration: dur_100ns,
+            key: is_key,
+        };
 
-    let out_size = cb.out_size;
-    cb.output.lock().unwrap().video(packet, || {
-        let avcc = cb
-            .avcc
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| "missing H.264 avcC extradata".to_owned())?;
-        Ok(MediaFormat::Video {
-            width: out_size.0,
-            height: out_size.1,
-            avcc,
-        })
-    });
+        let out_size = cb.out_size;
+        cb.output.lock().unwrap().video(packet, || {
+            let avcc = cb
+                .avcc
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| "missing H.264 avcC extradata".to_owned())?;
+            Ok(MediaFormat::Video {
+                width: out_size.0,
+                height: out_size.1,
+                avcc,
+            })
+        });
+    }));
 }
 
 unsafe extern "C" fn aac_packet_cb(
@@ -992,20 +996,22 @@ unsafe extern "C" fn aac_packet_cb(
     pts_100ns: i64,
     dur_100ns: i64,
 ) {
-    if ctx.is_null() || data.is_null() || len == 0 {
-        return;
-    }
-    // SAFETY: `ctx` is a valid `AacCallbackCtx` alive until after `obs_mac_aac_destroy`.
-    let cb = unsafe { &*(ctx as *const AacCallbackCtx) };
-    // SAFETY: `data` points to `len` valid bytes for the callback duration.
-    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
-    let packet = Packet {
-        data: Arc::from(bytes),
-        time: pts_100ns,
-        duration: dur_100ns,
-        key: true,
-    };
-    cb.output.lock().unwrap().audio(vec![packet]);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if ctx.is_null() || data.is_null() || len == 0 {
+            return;
+        }
+        // SAFETY: `ctx` is a valid `AacCallbackCtx` alive until after `obs_mac_aac_destroy`.
+        let cb = unsafe { &*(ctx as *const AacCallbackCtx) };
+        // SAFETY: `data` points to `len` valid bytes for the callback duration.
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+        let packet = Packet {
+            data: Arc::from(bytes),
+            time: pts_100ns,
+            duration: dur_100ns,
+            key: true,
+        };
+        cb.output.lock().unwrap().audio(vec![packet]);
+    }));
 }
 
 fn saturating_sub_atomic(counter: &AtomicUsize) {
@@ -1609,5 +1615,57 @@ mod tests {
                 av_delta_ms,
             );
         }
+    }
+
+    #[test]
+    fn crop_past_shrunk_width_does_not_panic_and_clears_canvas() {
+        let clock = Arc::new(Clock::new());
+        let started = Arc::new(AtomicBool::new(false));
+        let outputs = Arc::new(Mutex::new(Outputs::default()));
+
+        let enc = Encoder::new(
+            EncoderSettings {
+                origin: Some((100, 50)),
+                input: (200, 200),
+                output: (200, 200),
+                fps: 30,
+                bitrate: 1_000_000,
+                audio: false,
+                overlay: None,
+            },
+            clock,
+            started,
+            outputs,
+        )
+        .unwrap();
+
+        // Populate canvas with non-black pixels first.
+        let full = [255u8, 255, 255, 255].repeat(400 * 300);
+        enc.push_frame(&FrameRef {
+            data: &full,
+            size: (400, 300),
+            stride: 400 * 4,
+        });
+
+        // Window shrinks narrower than origin.x (80 < 100) while taller than origin.y (250 > 50).
+        let shrunk = [128u8, 64, 32, 255].repeat(80 * 250);
+        enc.push_frame(&FrameRef {
+            data: &shrunk,
+            size: (80, 250),
+            stride: 80 * 4,
+        });
+
+        let canvas = enc.inner.canvas.lock().unwrap();
+        assert!(
+            canvas
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|&px| px == [0, 0, 0, 255]),
+            "canvas should be cleared to opaque black when cropped past shrunk width"
+        );
+        drop(canvas);
+        let _ = enc.finish();
     }
 }

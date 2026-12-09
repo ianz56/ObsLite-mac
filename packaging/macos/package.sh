@@ -48,66 +48,86 @@ NOTARY_KEY_ID=""
 NOTARY_ISSUER=""
 ARTIFACT_SUFFIX=""
 
+die() {
+  echo "Error: $*" >&2
+  exit 1
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --x86_64)
-      X86_64_BIN="${2:-}"
+      [[ $# -ge 2 ]] || die "Missing value for $1"
+      X86_64_BIN="$2"
       shift 2
       ;;
     --arm64)
-      ARM64_BIN="${2:-}"
+      [[ $# -ge 2 ]] || die "Missing value for $1"
+      ARM64_BIN="$2"
       shift 2
       ;;
     --icns)
-      ICNS_PATH="${2:-}"
+      [[ $# -ge 2 ]] || die "Missing value for $1"
+      ICNS_PATH="$2"
       shift 2
       ;;
     --out-dir)
-      OUT_DIR="${2:-}"
+      [[ $# -ge 2 ]] || die "Missing value for $1"
+      OUT_DIR="$2"
       shift 2
       ;;
     --version)
-      VERSION="${2:-}"
+      [[ $# -ge 2 ]] || die "Missing value for $1"
+      VERSION="$2"
       shift 2
       ;;
     --license)
-      LICENSE_PATH="${2:-}"
+      [[ $# -ge 2 ]] || die "Missing value for $1"
+      LICENSE_PATH="$2"
       shift 2
       ;;
     --third-party-licenses)
-      THIRD_PARTY_LICENSES="${2:-}"
+      [[ $# -ge 2 ]] || die "Missing value for $1"
+      THIRD_PARTY_LICENSES="$2"
       shift 2
       ;;
     --info-plist)
-      INFO_PLIST="${2:-}"
+      [[ $# -ge 2 ]] || die "Missing value for $1"
+      INFO_PLIST="$2"
       shift 2
       ;;
     --entitlements)
-      ENTITLEMENTS_PATH="${2:-}"
+      [[ $# -ge 2 ]] || die "Missing value for $1"
+      ENTITLEMENTS_PATH="$2"
       shift 2
       ;;
     --sign-identity)
-      SIGN_IDENTITY="${2:-}"
+      [[ $# -ge 2 ]] || die "Missing value for $1"
+      SIGN_IDENTITY="$2"
       shift 2
       ;;
     --notary-profile)
-      NOTARY_PROFILE="${2:-}"
+      [[ $# -ge 2 ]] || die "Missing value for $1"
+      NOTARY_PROFILE="$2"
       shift 2
       ;;
     --notary-key)
-      NOTARY_KEY="${2:-}"
+      [[ $# -ge 2 ]] || die "Missing value for $1"
+      NOTARY_KEY="$2"
       shift 2
       ;;
     --notary-key-id)
-      NOTARY_KEY_ID="${2:-}"
+      [[ $# -ge 2 ]] || die "Missing value for $1"
+      NOTARY_KEY_ID="$2"
       shift 2
       ;;
     --notary-issuer)
-      NOTARY_ISSUER="${2:-}"
+      [[ $# -ge 2 ]] || die "Missing value for $1"
+      NOTARY_ISSUER="$2"
       shift 2
       ;;
     --artifact-suffix)
-      ARTIFACT_SUFFIX="${2:-}"
+      [[ $# -ge 2 ]] || die "Missing value for $1"
+      ARTIFACT_SUFFIX="$2"
       shift 2
       ;;
     -h|--help)
@@ -121,11 +141,6 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
-
-die() {
-  echo "Error: $*" >&2
-  exit 1
-}
 
 [[ -n "$X86_64_BIN" ]] || die "--x86_64 is required"
 [[ -n "$ARM64_BIN" ]] || die "--arm64 is required"

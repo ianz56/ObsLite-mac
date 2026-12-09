@@ -393,17 +393,18 @@ impl CallbackState {
             .as_ref()
             .ok_or_else(|| "not recording".to_owned())?;
         let area = recorded_area(rec.region, size)?;
-        let input = match area {
+        let raw_input = match area {
             Some(r) => (r.width, r.height),
             None => (size.0 & !1, size.1 & !1),
         };
-        if input.0 < 2 || input.1 < 2 {
+        if raw_input.0 < 2 || raw_input.1 < 2 {
             return Err(tr!(
                 "esta fuente no está disponible",
                 "this source is not available"
             )
             .to_owned());
         }
+        let input = (raw_input.0.max(2) & !1, raw_input.1.max(2) & !1);
         let output = rec.resolution.apply(input);
         let settings = EncoderSettings {
             origin: area.map(|r| (r.x, r.y)),

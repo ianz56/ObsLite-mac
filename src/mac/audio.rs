@@ -38,17 +38,19 @@ pub fn list_devices(kind: InputKind) -> Vec<Device> {
 }
 
 unsafe extern "C" fn on_mic_device(ctx: *mut c_void, uid: *const c_char, name: *const c_char) {
-    if ctx.is_null() || uid.is_null() || name.is_null() {
-        return;
-    }
-    // SAFETY: `ctx` is a valid `&mut Vec<Device>` passed into `obs_mac_list_mic_devices`, and
-    // `uid` / `name` are valid NUL-terminated UTF-8 strings for the duration of this callback.
-    unsafe {
-        let devices = &mut *ctx.cast::<Vec<Device>>();
-        let id = CStr::from_ptr(uid).to_string_lossy().into_owned();
-        let name = CStr::from_ptr(name).to_string_lossy().into_owned();
-        devices.push(Device { id, name });
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if ctx.is_null() || uid.is_null() || name.is_null() {
+            return;
+        }
+        // SAFETY: `ctx` is a valid `&mut Vec<Device>` passed into `obs_mac_list_mic_devices`, and
+        // `uid` / `name` are valid NUL-terminated UTF-8 strings for the duration of this callback.
+        unsafe {
+            let devices = &mut *ctx.cast::<Vec<Device>>();
+            let id = CStr::from_ptr(uid).to_string_lossy().into_owned();
+            let name = CStr::from_ptr(name).to_string_lossy().into_owned();
+            devices.push(Device { id, name });
+        }
+    }));
 }
 
 /// Shared state accessed from Swift audio callbacks while a stream is running.
@@ -102,40 +104,44 @@ unsafe extern "C" fn on_audio_samples(
     interleaved_48k_stereo: *const f32,
     float_count: usize,
 ) {
-    if ctx.is_null() || interleaved_48k_stereo.is_null() || float_count == 0 {
-        return;
-    }
-    // SAFETY: `ctx` remains valid until `obs_mac_*_stop` returns and drains all callbacks;
-    // `interleaved_48k_stereo` points to `float_count` readable `f32` elements for this call.
-    unsafe {
-        let state = &*ctx.cast::<AudioCallbackState>();
-        let samples = std::slice::from_raw_parts(interleaved_48k_stereo, float_count);
-        let has_signal = samples.iter().any(|&s| s != 0.0);
-        if has_signal {
-            let elapsed_ms = state.start.elapsed().as_millis() as u64;
-            state.last_packet_ms.store(elapsed_ms, Ordering::Release);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if ctx.is_null() || interleaved_48k_stereo.is_null() || float_count == 0 {
+            return;
         }
-        (*state.shared).deliver(samples.to_vec());
-    }
+        // SAFETY: `ctx` remains valid until `obs_mac_*_stop` returns and drains all callbacks;
+        // `interleaved_48k_stereo` points to `float_count` readable `f32` elements for this call.
+        unsafe {
+            let state = &*ctx.cast::<AudioCallbackState>();
+            let samples = std::slice::from_raw_parts(interleaved_48k_stereo, float_count);
+            let has_signal = samples.iter().any(|&s| s != 0.0);
+            if has_signal {
+                let elapsed_ms = state.start.elapsed().as_millis() as u64;
+                state.last_packet_ms.store(elapsed_ms, Ordering::Release);
+            }
+            (*state.shared).deliver(samples.to_vec());
+        }
+    }));
 }
 
 unsafe extern "C" fn on_audio_ended(ctx: *mut c_void, error_nullable: *const c_char) {
-    if ctx.is_null() {
-        return;
-    }
-    // SAFETY: `ctx` remains valid until `obs_mac_*_stop` returns; `error_nullable` is either null
-    // or a valid NUL-terminated UTF-8 string for the duration of this callback.
-    unsafe {
-        let state = &*ctx.cast::<AudioCallbackState>();
-        let msg = (!error_nullable.is_null()).then(|| {
-            CStr::from_ptr(error_nullable)
-                .to_string_lossy()
-                .into_owned()
-        });
-        if let Ok(mut ended) = state.ended.lock() {
-            *ended = Some(msg);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if ctx.is_null() {
+            return;
         }
-    }
+        // SAFETY: `ctx` remains valid until `obs_mac_*_stop` returns; `error_nullable` is either null
+        // or a valid NUL-terminated UTF-8 string for the duration of this callback.
+        unsafe {
+            let state = &*ctx.cast::<AudioCallbackState>();
+            let msg = (!error_nullable.is_null()).then(|| {
+                CStr::from_ptr(error_nullable)
+                    .to_string_lossy()
+                    .into_owned()
+            });
+            if let Ok(mut ended) = state.ended.lock() {
+                *ended = Some(msg);
+            }
+        }
+    }));
 }
 
 /// Captures 48 kHz interleaved stereo `f32` audio for `kind` until `shared.stopped()` is true.

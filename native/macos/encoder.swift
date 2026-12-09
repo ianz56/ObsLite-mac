@@ -234,6 +234,18 @@ private final class VTEncoderState {
             return
         }
 
+        var delivered = false
+        defer {
+            if !delivered {
+                lock.lock()
+                let stillValid = !invalidated
+                lock.unlock()
+                if stillValid {
+                    onPacket(ctx, nil, 0, 0, 0, false, nil, 0)
+                }
+            }
+        }
+
         if status != noErr {
             lock.lock()
             callbackError = status
@@ -291,6 +303,7 @@ private final class VTEncoderState {
            lengthAtOffset == totalLength,
            totalLength > 0 {
             let u8Ptr = UnsafeRawPointer(ptr).assumingMemoryBound(to: UInt8.self)
+            delivered = true
             emitPacket(dataPtr: u8Ptr, len: totalLength, pts100ns: pts100ns, dur100ns: dur100ns, isKey: isKey, avccData: avccData)
             return
         }
@@ -305,6 +318,7 @@ private final class VTEncoderState {
         guard copyStatus == kCMBlockBufferNoErr else { return }
         contiguous.withUnsafeBufferPointer { buf in
             guard let base = buf.baseAddress else { return }
+            delivered = true
             emitPacket(dataPtr: base, len: len, pts100ns: pts100ns, dur100ns: dur100ns, isKey: isKey, avccData: avccData)
         }
     }

@@ -16,6 +16,7 @@ private final class ObsMacHotkeysManager {
     let ctx: UnsafeMutableRawPointer?
     let onEvent: ObsMacHotkeyEventCb
     let lock = NSLock()
+    var destroyed = false
     var eventHandler: EventHandlerRef?
     var hotKeys: [EventHotKeyRef] = []
 
@@ -55,6 +56,11 @@ private func obsMacHotkeyCarbonHandler(
     } else if kind == UInt32(kEventHotKeyReleased) {
         down = false
     } else {
+        return OSStatus(eventNotHandledErr)
+    }
+    manager.lock.lock()
+    defer { manager.lock.unlock() }
+    if manager.destroyed {
         return OSStatus(eventNotHandledErr)
     }
     manager.onEvent(manager.ctx, hotKeyID.id, down)
@@ -103,6 +109,11 @@ public func obs_mac_hotkeys_register(
 ) -> Bool {
     guard let handle else { return false }
     let manager = Unmanaged<ObsMacHotkeysManager>.fromOpaque(handle).takeUnretainedValue()
+    manager.lock.lock()
+    defer { manager.lock.unlock() }
+    if manager.destroyed {
+        return false
+    }
     let hotKeyID = EventHotKeyID(signature: obsMacHotkeySignature, id: id)
     var hotKeyRef: EventHotKeyRef?
     let status = RegisterEventHotKey(
@@ -116,9 +127,7 @@ public func obs_mac_hotkeys_register(
     guard status == noErr, let hotKeyRef else {
         return false
     }
-    manager.lock.lock()
     manager.hotKeys.append(hotKeyRef)
-    manager.lock.unlock()
     return true
 }
 
@@ -127,9 +136,9 @@ public func obs_mac_hotkeys_unregister_all(_ handle: UnsafeMutableRawPointer?) {
     guard let handle else { return }
     let manager = Unmanaged<ObsMacHotkeysManager>.fromOpaque(handle).takeUnretainedValue()
     manager.lock.lock()
+    defer { manager.lock.unlock() }
     let refs = manager.hotKeys
     manager.hotKeys.removeAll()
-    manager.lock.unlock()
     for ref in refs {
         UnregisterEventHotKey(ref)
     }
@@ -140,17 +149,18 @@ public func obs_mac_hotkeys_destroy(_ handle: UnsafeMutableRawPointer?) {
     guard let handle else { return }
     let manager = Unmanaged<ObsMacHotkeysManager>.fromOpaque(handle).takeRetainedValue()
     manager.lock.lock()
+    manager.destroyed = true
     let refs = manager.hotKeys
     manager.hotKeys.removeAll()
     let handler = manager.eventHandler
     manager.eventHandler = nil
-    manager.lock.unlock()
     for ref in refs {
         UnregisterEventHotKey(ref)
     }
     if let handler {
         RemoveEventHandler(handler)
     }
+    manager.lock.unlock()
 }
 
 private func resolveNSWindow(_ ptr: UnsafeMutableRawPointer?) -> NSWindow? {

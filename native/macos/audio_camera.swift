@@ -279,7 +279,7 @@ private final class StereoResampler {
                         { _, ioNumberDataPackets, ioData, _, inUserData -> OSStatus in
                             guard let inUserData else {
                                 ioNumberDataPackets.pointee = 0
-                                return noErr
+                                return OSStatus(0x6E65_6564)
                             }
                             let feed = Unmanaged<InputFeed>.fromOpaque(inUserData).takeUnretainedValue()
                             let remaining = feed.totalFrames - feed.offsetFrames
@@ -290,7 +290,7 @@ private final class StereoResampler {
                                     abl[0].mData = nil
                                     abl[0].mDataByteSize = 0
                                 }
-                                return noErr
+                                return OSStatus(0x6E65_6564)
                             }
                             let toProvide = min(remaining, Int(ioNumberDataPackets.pointee))
                             let startPtr = feed.ptr.advanced(by: feed.offsetFrames * 2)
@@ -318,7 +318,7 @@ private final class StereoResampler {
                         }
                     }
                 }
-                if status != noErr || packetCount == 0 {
+                if (status != noErr && status != OSStatus(0x6E65_6564)) || packetCount == 0 {
                     break
                 }
             }
@@ -534,12 +534,11 @@ private final class ObsMacMicCapture {
 
     private func notifyEnded(_ message: String) {
         lock.lock()
+        defer { lock.unlock() }
         if stopped || endedSent {
-            lock.unlock()
             return
         }
         endedSent = true
-        lock.unlock()
 
         if let onEnded {
             message.withCString { ptr in
@@ -1196,8 +1195,17 @@ private final class ObsMacSCAudioCapture: NSObject, SCStreamDelegate, SCStreamOu
         config.queueDepth = 2
 
         let stream = SCStream(filter: filter, configuration: config, delegate: self)
-        try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
-        try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
+        do {
+            try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
+            try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
+        } catch {
+            lock.lock()
+            stopped = true
+            lock.unlock()
+            audioQueue.sync {}
+            videoQueue.sync {}
+            throw error
+        }
 
         let startSem = DispatchSemaphore(value: 0)
         var startError: Error?
@@ -1206,7 +1214,16 @@ private final class ObsMacSCAudioCapture: NSObject, SCStreamDelegate, SCStreamOu
             startSem.signal()
         }
         if startSem.wait(timeout: .now() + 5.0) == .timedOut {
-            stream.stopCapture { _ in }
+            lock.lock()
+            stopped = true
+            lock.unlock()
+            let stopSem = DispatchSemaphore(value: 0)
+            stream.stopCapture { _ in
+                stopSem.signal()
+            }
+            _ = stopSem.wait(timeout: .now() + 1.0)
+            audioQueue.sync {}
+            videoQueue.sync {}
             throw NSError(
                 domain: "ObsLiteAudio",
                 code: -15,
@@ -1214,6 +1231,11 @@ private final class ObsMacSCAudioCapture: NSObject, SCStreamDelegate, SCStreamOu
             )
         }
         if let startError {
+            lock.lock()
+            stopped = true
+            lock.unlock()
+            audioQueue.sync {}
+            videoQueue.sync {}
             throw startError
         }
 
@@ -1248,12 +1270,11 @@ private final class ObsMacSCAudioCapture: NSObject, SCStreamDelegate, SCStreamOu
 
     private func notifyEnded(_ message: String) {
         lock.lock()
+        defer { lock.unlock() }
         if stopped || endedSent {
-            lock.unlock()
             return
         }
         endedSent = true
-        lock.unlock()
 
         if let onEnded {
             message.withCString { ptr in
@@ -1334,7 +1355,10 @@ private final class ObsMacSCAudioCapture: NSObject, SCStreamDelegate, SCStreamOu
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        notifyEnded(error.localizedDescription)
+        let message = error.localizedDescription
+        audioQueue.async { [weak self] in
+            self?.notifyEnded(message)
+        }
     }
 }
 
@@ -1421,6 +1445,12 @@ private final class ObsMacCameraCapture: NSObject, AVCaptureVideoDataOutputSampl
 
     private let sessionQueue = DispatchQueue(label: "obs.mac.camera.session")
     private let sampleQueue = DispatchQueue(label: "obs.mac.camera.sample")
+    private lazy var observerQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.underlyingQueue = sessionQueue
+        q.maxConcurrentOperationCount = 1
+        return q
+    }()
     private let lock = NSLock()
     private var stopped = false
     private var endedSent = false
@@ -1511,6 +1541,11 @@ private final class ObsMacCameraCapture: NSObject, AVCaptureVideoDataOutputSampl
         }
 
         if let configError {
+            lock.lock()
+            stopped = true
+            lock.unlock()
+            sessionQueue.sync {}
+            sampleQueue.sync {}
             throw configError
         }
 
@@ -1523,7 +1558,12 @@ private final class ObsMacCameraCapture: NSObject, AVCaptureVideoDataOutputSampl
         }
 
         if startFailed {
+            lock.lock()
+            stopped = true
+            lock.unlock()
             removeObservers()
+            sessionQueue.sync {}
+            sampleQueue.sync {}
             throw NSError(
                 domain: "ObsLiteCamera",
                 code: -24,
@@ -1556,12 +1596,11 @@ private final class ObsMacCameraCapture: NSObject, AVCaptureVideoDataOutputSampl
 
     private func notifyEnded(_ message: String) {
         lock.lock()
+        defer { lock.unlock() }
         if stopped || endedSent {
-            lock.unlock()
             return
         }
         endedSent = true
-        lock.unlock()
 
         if let onEnded {
             message.withCString { ptr in
@@ -1654,14 +1693,14 @@ private final class ObsMacCameraCapture: NSObject, AVCaptureVideoDataOutputSampl
         let discObs = nc.addObserver(
             forName: .AVCaptureDeviceWasDisconnected,
             object: device,
-            queue: nil
+            queue: observerQueue
         ) { [weak self] _ in
             self?.notifyEnded("Camera disconnected")
         }
         let errObs = nc.addObserver(
             forName: .AVCaptureSessionRuntimeError,
             object: session,
-            queue: nil
+            queue: observerQueue
         ) { [weak self] note in
             let err = note.userInfo?[AVCaptureSessionErrorKey] as? NSError
             self?.notifyEnded(err?.localizedDescription ?? "Camera session error")
