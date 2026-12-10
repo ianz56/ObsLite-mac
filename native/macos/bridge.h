@@ -142,6 +142,21 @@ void* obs_mac_vt_create(
     char** encoder_name_out,
     char** err_out
 );
+void* obs_mac_vt_create_with_mode(
+    uint32_t in_w,
+    uint32_t in_h,
+    uint32_t out_w,
+    uint32_t out_h,
+    uint32_t fps,
+    uint32_t bitrate,
+    int32_t mode,
+    void* ctx,
+    ObsMacVideoPacketCb on_packet,
+    int32_t* status_out,
+    char** encoder_name_out,
+    char** err_out
+);
+int32_t obs_mac_vt_backend_status(void* handle);
 bool obs_mac_vt_encode_bgra(
     void* handle,
     const uint8_t* bgra,

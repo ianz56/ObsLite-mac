@@ -37,6 +37,21 @@ private struct OSStatusError: Error {
 
 // MARK: - VideoToolbox H.264
 
+private enum VTEncoderBackend: Int32 {
+    case unknown = 0
+    case hardware = 1
+    case software = 2
+}
+
+private enum VTEncoderInitStatus: Int32 {
+    case hardwareActive = 1
+    case softwareActive = 2
+    case unknownCapabilityActive = 3
+    case hardwareInitFailedSoftwareFallbackActive = 4
+    case hardwareUnavailable = 5
+    case softwareFallbackFailed = 6
+}
+
 private final class VTEncoderState {
     let inW: UInt32
     let inH: UInt32
@@ -48,7 +63,7 @@ private final class VTEncoderState {
     let onPacket: ObsMacVideoPacketCb
 
     var session: VTCompressionSession?
-    var isHardware: Bool = false
+    var backend: VTEncoderBackend = .unknown
     var inPool: CVPixelBufferPool?
     var outPool: CVPixelBufferPool?
     var transferSession: VTPixelTransferSession?
@@ -80,7 +95,7 @@ private final class VTEncoderState {
         self.onPacket = onPacket
     }
 
-    func createSession(requireHardware: Bool) -> Result<(VTCompressionSession, Bool), OSStatusError> {
+    func createSession(requireHardware: Bool) -> Result<(VTCompressionSession, VTEncoderBackend), OSStatusError> {
         let spec: [CFString: Any]
         if requireHardware {
             spec = [
@@ -173,14 +188,17 @@ private final class VTEncoderState {
             allocator: kCFAllocatorDefault,
             valueOut: &usingHWRef
         )
-        let actualHW: Bool
+        let actualBackend: VTEncoderBackend
         if hwStatus == noErr, let cfVal = usingHWRef, CFGetTypeID(cfVal) == CFBooleanGetTypeID() {
-            actualHW = CFBooleanGetValue((cfVal as! CFBoolean))
+            actualBackend = CFBooleanGetValue((cfVal as! CFBoolean)) ? .hardware : .software
+        } else if !requireHardware {
+            actualBackend = .software
         } else {
-            actualHW = requireHardware
+            // Do not infer hardware acceleration solely from session creation succeeding.
+            actualBackend = .unknown
         }
 
-        return .success((session, actualHW))
+        return .success((session, actualBackend))
     }
 
     func createPixelBufferPool(width: UInt32, height: UInt32) -> CVPixelBufferPool? {
@@ -217,9 +235,9 @@ private final class VTEncoderState {
         lock.unlock()
 
         switch createSession(requireHardware: false) {
-        case .success(let (swSession, actualHW)):
+        case .success(let (swSession, actualBackend)):
             session = swSession
-            isHardware = actualHW
+            backend = actualBackend
             return true
         case .failure:
             return false
@@ -374,8 +392,42 @@ public func obs_mac_vt_create(
     _ encoderNameOut: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,
     _ errOut: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
 ) -> UnsafeMutableRawPointer? {
+    obs_mac_vt_create_with_mode(
+        inW,
+        inH,
+        outW,
+        outH,
+        fps,
+        bitrate,
+        0,
+        ctx,
+        onPacket,
+        nil,
+        encoderNameOut,
+        errOut
+    )
+}
+
+@_cdecl("obs_mac_vt_create_with_mode")
+public func obs_mac_vt_create_with_mode(
+    _ inW: UInt32,
+    _ inH: UInt32,
+    _ outW: UInt32,
+    _ outH: UInt32,
+    _ fps: UInt32,
+    _ bitrate: UInt32,
+    _ mode: Int32, /* 0=Auto, 1=ForceHardwareOnly, 2=ForceSoftwareOnly, 3=SimulateHwInitFail, 4=SimulateBothInitFail */
+    _ ctx: UnsafeMutableRawPointer?,
+    _ onPacket: ObsMacVideoPacketCb?,
+    _ statusOut: UnsafeMutablePointer<Int32>?,
+    _ encoderNameOut: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,
+    _ errOut: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> UnsafeMutableRawPointer? {
     if let encoderNameOut {
         encoderNameOut.pointee = nil
+    }
+    if let statusOut {
+        statusOut.pointee = 0
     }
     guard let onPacket else {
         obsMacSetError(errOut, "VideoToolbox output callback is null")
@@ -397,19 +449,68 @@ public func obs_mac_vt_create(
         onPacket: onPacket
     )
 
-    let sessionResult: Result<(VTCompressionSession, Bool), OSStatusError>
-    switch state.createSession(requireHardware: true) {
-    case .success(let pair):
-        sessionResult = .success(pair)
-    case .failure:
+    let sessionResult: Result<(VTCompressionSession, VTEncoderBackend), OSStatusError>
+    var initStatus: VTEncoderInitStatus
+
+    switch mode {
+    case 1: // ForceHardwareOnly
+        switch state.createSession(requireHardware: true) {
+        case .success(let pair):
+            sessionResult = .success(pair)
+            initStatus = pair.1 == .hardware ? .hardwareActive : (pair.1 == .software ? .softwareActive : .unknownCapabilityActive)
+        case .failure(let err):
+            statusOut?.pointee = VTEncoderInitStatus.hardwareUnavailable.rawValue
+            obsMacSetError(errOut, "Hardware VideoToolbox encoder unavailable (OSStatus \(err.status))")
+            return nil
+        }
+    case 2: // ForceSoftwareOnly
         sessionResult = state.createSession(requireHardware: false)
+        initStatus = .softwareActive
+    case 3: // SimulateHwInitFail -> exercise software fallback path
+        switch state.createSession(requireHardware: false) {
+        case .success(let pair):
+            sessionResult = .success(pair)
+            initStatus = .hardwareInitFailedSoftwareFallbackActive
+        case .failure(let err):
+            statusOut?.pointee = VTEncoderInitStatus.softwareFallbackFailed.rawValue
+            obsMacSetError(errOut, "Software VideoToolbox fallback failed after simulated HW failure (OSStatus \(err.status))")
+            return nil
+        }
+    case 4: // SimulateBothInitFail
+        statusOut?.pointee = VTEncoderInitStatus.softwareFallbackFailed.rawValue
+        obsMacSetError(errOut, "Simulated hardware and software VideoToolbox initialization failure")
+        return nil
+    default: // Auto (HW preferred -> SW fallback)
+        switch state.createSession(requireHardware: true) {
+        case .success(let pair):
+            sessionResult = .success(pair)
+            switch pair.1 {
+            case .hardware:
+                initStatus = .hardwareActive
+            case .software:
+                initStatus = .softwareActive
+            case .unknown:
+                initStatus = .unknownCapabilityActive
+            }
+        case .failure:
+            switch state.createSession(requireHardware: false) {
+            case .success(let pair):
+                sessionResult = .success(pair)
+                initStatus = .hardwareInitFailedSoftwareFallbackActive
+            case .failure(let err):
+                statusOut?.pointee = VTEncoderInitStatus.softwareFallbackFailed.rawValue
+                obsMacSetError(errOut, "VTCompressionSessionCreate failed on both HW and SW fallback (OSStatus \(err.status))")
+                return nil
+            }
+        }
     }
 
     switch sessionResult {
-    case .success(let (session, actualHW)):
+    case .success(let (session, actualBackend)):
         state.session = session
-        state.isHardware = actualHW
+        state.backend = actualBackend
     case .failure(let err):
+        statusOut?.pointee = VTEncoderInitStatus.softwareFallbackFailed.rawValue
         obsMacSetError(errOut, "VTCompressionSessionCreate failed (OSStatus \(err.status))")
         return nil
     }
@@ -440,12 +541,28 @@ public func obs_mac_vt_create(
         state.outPool = outPool
     }
 
+    statusOut?.pointee = initStatus.rawValue
     if let encoderNameOut {
-        let name = state.isHardware ? "VideoToolbox H.264 (Hardware)" : "VideoToolbox H.264 (Software)"
+        let name: String
+        switch state.backend {
+        case .hardware:
+            name = "VideoToolbox H.264 (Hardware)"
+        case .software:
+            name = "VideoToolbox H.264 (Software)"
+        case .unknown:
+            name = "VideoToolbox H.264 (Unknown)"
+        }
         encoderNameOut.pointee = obsMacMakeCString(name)
     }
 
     return Unmanaged.passRetained(state).toOpaque()
+}
+
+@_cdecl("obs_mac_vt_backend_status")
+public func obs_mac_vt_backend_status(_ handle: UnsafeMutableRawPointer?) -> Int32 {
+    guard let handle else { return VTEncoderBackend.unknown.rawValue }
+    let state = Unmanaged<VTEncoderState>.fromOpaque(handle).takeUnretainedValue()
+    return state.backend.rawValue
 }
 
 @_cdecl("obs_mac_vt_encode_bgra")
@@ -480,10 +597,11 @@ public func obs_mac_vt_encode_bgra(
     state.lock.unlock()
 
     if prevCbErr != noErr {
-        if !emitted && state.isHardware && state.fallbackToSoftware() {
+        if !emitted && state.backend != .software && state.fallbackToSoftware() {
             // Transparently recovered from async first-frame HW failure.
         } else {
-            obsMacSetError(errOut, "VideoToolbox encode callback failed (OSStatus \(prevCbErr))")
+            let role = state.backend == .hardware ? "hardware encoder" : "encoder"
+            obsMacSetError(errOut, "VideoToolbox \(role) failed during recording (OSStatus \(prevCbErr))")
             return false
         }
     }
@@ -578,10 +696,11 @@ private func encodePixelBuffer(
     state.lock.unlock()
 
     if prevCbErr != noErr {
-        if !emitted && state.isHardware && state.fallbackToSoftware() {
+        if !emitted && state.backend != .software && state.fallbackToSoftware() {
             // Transparently recovered from async first-frame HW failure.
         } else {
-            obsMacSetError(errOut, "VideoToolbox encode callback failed (OSStatus \(prevCbErr))")
+            let role = state.backend == .hardware ? "hardware encoder" : "encoder"
+            obsMacSetError(errOut, "VideoToolbox \(role) failed during recording (OSStatus \(prevCbErr))")
             return false
         }
     }
@@ -608,7 +727,7 @@ private func encodePixelBuffer(
         infoFlagsOut: &infoFlags
     )
 
-    if encodeStatus != noErr && !state.firstFrameSent && state.isHardware {
+    if encodeStatus != noErr && !state.firstFrameSent && state.backend != .software {
         if state.fallbackToSoftware(), let swSession = state.session {
             session = swSession
             encodeStatus = VTCompressionSessionEncodeFrame(

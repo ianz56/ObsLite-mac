@@ -1098,6 +1098,7 @@ unsafe fn take_c_bytes(ptr: *mut u8, len: usize) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::ffi::{obs_mac_vt_backend_status, obs_mac_vt_create_with_mode};
     use super::*;
     use std::path::PathBuf;
 
@@ -1173,7 +1174,8 @@ mod tests {
         assert!(started.load(Ordering::Acquire));
         assert!(
             enc.name() == "VideoToolbox H.264 (Hardware)"
-                || enc.name() == "VideoToolbox H.264 (Software)",
+                || enc.name() == "VideoToolbox H.264 (Software)"
+                || enc.name() == "VideoToolbox H.264 (Unknown)",
             "unexpected encoder name: {}",
             enc.name()
         );
@@ -1717,5 +1719,123 @@ mod tests {
         );
         drop(canvas);
         let _ = enc.finish();
+    }
+
+    #[test]
+    fn videotoolbox_runtime_capability_fallback_and_instrumentation() {
+        unsafe extern "C" fn capture_pkt(
+            ctx: *mut c_void,
+            data: *const u8,
+            len: usize,
+            _pts: i64,
+            _dur: i64,
+            is_key: bool,
+            avcc_ptr: *const u8,
+            avcc_len: usize,
+        ) {
+            if ctx.is_null() || data.is_null() || len == 0 {
+                return;
+            }
+            let stats = unsafe { &*(ctx as *const (AtomicUsize, AtomicBool)) };
+            stats.0.fetch_add(1, Ordering::Relaxed);
+            if is_key && !avcc_ptr.is_null() && avcc_len > 0 {
+                stats.1.store(true, Ordering::Release);
+            }
+        }
+
+        let probe = |mode: i32, encode_test_frame: bool| -> (i32, Option<i32>, Option<String>, usize, bool, Option<String>) {
+            let stats = Box::into_raw(Box::new((AtomicUsize::new(0), AtomicBool::new(false))));
+            let mut status_out: i32 = 0;
+            let mut name_ptr: *mut c_char = std::ptr::null_mut();
+            let mut err_ptr: *mut c_char = std::ptr::null_mut();
+            let handle = unsafe {
+                obs_mac_vt_create_with_mode(
+                    320,
+                    240,
+                    320,
+                    240,
+                    30,
+                    1_000_000,
+                    mode,
+                    stats.cast(),
+                    capture_pkt,
+                    &mut status_out,
+                    &mut name_ptr,
+                    &mut err_ptr,
+                )
+            };
+            let name = unsafe { take_c_string(name_ptr) };
+            let err = unsafe { take_c_string(err_ptr) };
+            let backend = (!handle.is_null()).then(|| unsafe { obs_mac_vt_backend_status(handle) });
+            if !handle.is_null() && encode_test_frame {
+                let frame = [90u8, 140, 210, 255].repeat(320 * 240);
+                let mut enc_err: *mut c_char = std::ptr::null_mut();
+                let ok = unsafe {
+                    obs_mac_vt_encode_bgra(
+                        handle,
+                        frame.as_ptr(),
+                        320 * 4,
+                        0,
+                        10_000_000 / 30,
+                        true,
+                        &mut enc_err,
+                    )
+                };
+                let _ = unsafe { take_c_string(enc_err) };
+                assert!(ok, "encode failed for mode {mode}");
+                let mut flush_err: *mut c_char = std::ptr::null_mut();
+                let flushed = unsafe { obs_mac_vt_flush(handle, &mut flush_err) };
+                let _ = unsafe { take_c_string(flush_err) };
+                assert!(flushed, "flush failed for mode {mode}");
+            }
+            if !handle.is_null() {
+                unsafe { obs_mac_vt_destroy(handle) };
+            }
+            let stats_box = unsafe { Box::from_raw(stats) };
+            (
+                status_out,
+                backend,
+                name,
+                stats_box.0.load(Ordering::Relaxed),
+                stats_box.1.load(Ordering::Acquire),
+                err,
+            )
+        };
+
+        // mode 0 = Auto: must report accurate capability (1=HW, 2=SW, 3=Unknown, or 4=SW fallback)
+        let (st0, be0, name0, pkts0, avcc0, err0) = probe(0, true);
+        assert!(
+            matches!(st0, 1..=4),
+            "unexpected Auto init status {st0}, err={err0:?}"
+        );
+        assert!(pkts0 >= 1 && avcc0, "Auto mode failed to emit keyframe+avcC");
+        assert!(name0.is_some());
+        assert!(matches!(be0, Some(0..=2)));
+
+        // mode 2 = ForceSoftwareOnly: must report SoftwareActive (2) and backend=2
+        let (st2, be2, name2, pkts2, avcc2, err2) = probe(2, true);
+        assert_eq!(st2, 2, "expected SoftwareActive (2), err={err2:?}");
+        assert_eq!(be2, Some(2));
+        assert_eq!(name2.as_deref(), Some("VideoToolbox H.264 (Software)"));
+        assert!(pkts2 >= 1 && avcc2);
+
+        // mode 3 = SimulateHwInitFail: must fall back to software (status=4, backend=2)
+        let (st3, be3, name3, pkts3, avcc3, err3) = probe(3, true);
+        assert_eq!(
+            st3, 4,
+            "expected HardwareInitFailedSoftwareFallbackActive (4), err={err3:?}"
+        );
+        assert_eq!(be3, Some(2));
+        assert_eq!(name3.as_deref(), Some("VideoToolbox H.264 (Software)"));
+        assert!(pkts3 >= 1 && avcc3);
+
+        // mode 4 = SimulateBothInitFail: must fail honestly with SoftwareFallbackFailed (6)
+        let (st4, be4, name4, pkts4, avcc4, err4) = probe(4, false);
+        assert_eq!(st4, 6);
+        assert_eq!(be4, None);
+        assert_eq!(name4, None);
+        assert_eq!(pkts4, 0);
+        assert!(!avcc4);
+        assert!(err4.is_some());
     }
 }

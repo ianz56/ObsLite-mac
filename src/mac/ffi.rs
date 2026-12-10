@@ -136,6 +136,21 @@ unsafe extern "C" {
         encoder_name_out: *mut *mut c_char,
         err_out: *mut *mut c_char,
     ) -> *mut c_void;
+    pub fn obs_mac_vt_create_with_mode(
+        in_w: u32,
+        in_h: u32,
+        out_w: u32,
+        out_h: u32,
+        fps: u32,
+        bitrate: u32,
+        mode: i32,
+        ctx: *mut c_void,
+        on_packet: ObsMacVideoPacketCb,
+        status_out: *mut i32,
+        encoder_name_out: *mut *mut c_char,
+        err_out: *mut *mut c_char,
+    ) -> *mut c_void;
+    pub fn obs_mac_vt_backend_status(handle: *mut c_void) -> i32;
     pub fn obs_mac_vt_encode_bgra(
         handle: *mut c_void,
         bgra: *const u8,
