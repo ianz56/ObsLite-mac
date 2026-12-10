@@ -112,6 +112,18 @@ unsafe extern "C" {
     ) -> *mut c_void;
     pub fn obs_mac_sc_audio_stop(handle: *mut c_void);
     pub fn obs_mac_sc_audio_destroy(handle: *mut c_void);
+    pub fn obs_mac_test_resample_run(
+        sample_rate: f64,
+        channels: u32,
+        bits_per_channel: u32,
+        is_float: bool,
+        is_non_interleaved: bool,
+        raw_bytes: *const u8,
+        total_bytes: usize,
+        chunk_frames: usize,
+        ctx: *mut c_void,
+        on_samples: ObsMacAudioSamplesCb,
+    ) -> bool;
 
     pub fn obs_mac_camera_start(
         unique_id: *const c_char,

@@ -103,6 +103,18 @@ void* obs_mac_sc_audio_start(
 );
 void obs_mac_sc_audio_stop(void* handle);
 void obs_mac_sc_audio_destroy(void* handle);
+bool obs_mac_test_resample_run(
+    double sample_rate,
+    uint32_t channels,
+    uint32_t bits_per_channel,
+    bool is_float,
+    bool is_non_interleaved,
+    const uint8_t* raw_bytes,
+    size_t total_bytes,
+    size_t chunk_frames,
+    void* ctx,
+    ObsMacAudioSamplesCb on_samples
+);
 
 // Camera (AVCaptureSession)
 typedef void (*ObsMacCameraOpenedCb)(void* ctx);

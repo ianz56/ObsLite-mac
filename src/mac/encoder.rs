@@ -2117,4 +2117,54 @@ mod tests {
         assert!(vf_d >= 45, "mid-mdat repair decoded only {vf_d} frames");
         assert!(ab_d > 0, "mid-mdat repair decoded 0 audio buffers");
     }
+
+    #[test]
+    fn aac_encoder_flushes_odd_trailing_pcm_cleanly() {
+        unsafe extern "C" fn count_aac(
+            ctx: *mut c_void,
+            data: *const u8,
+            len: usize,
+            _pts: i64,
+            _dur: i64,
+        ) {
+            if !ctx.is_null() && !data.is_null() && len > 0 {
+                let c = unsafe { &*(ctx as *const AtomicUsize) };
+                c.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let emitted = Box::into_raw(Box::new(AtomicUsize::new(0)));
+        let mut cookie_ptr: *mut u8 = std::ptr::null_mut();
+        let mut cookie_len = 0usize;
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let aac = unsafe {
+            obs_mac_aac_create(
+                AAC_BITRATE,
+                emitted.cast(),
+                count_aac,
+                &mut cookie_ptr,
+                &mut cookie_len,
+                &mut err_ptr,
+            )
+        };
+        let _ = unsafe { take_c_bytes(cookie_ptr, cookie_len) };
+        let err_s = unsafe { take_c_string(err_ptr) };
+        assert!(!aac.is_null(), "aac create failed: {err_s:?}");
+
+        // Feed 1500 frames (odd relative to 1024-sample AAC frame size) + 2 stray unaligned bytes.
+        let mut pcm = vec![0u8; 1500 * 4 + 2];
+        for n in 0..1500usize {
+            let s = ((n as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 6000.0) as i16;
+            pcm[n * 4..n * 4 + 2].copy_from_slice(&s.to_le_bytes());
+            pcm[n * 4 + 2..n * 4 + 4].copy_from_slice(&s.to_le_bytes());
+        }
+        assert!(unsafe { obs_mac_aac_encode_s16(aac, pcm.as_ptr(), pcm.len(), &mut err_ptr) });
+        let _ = unsafe { take_c_string(err_ptr) };
+        assert!(unsafe { obs_mac_aac_flush(aac, &mut err_ptr) });
+        let _ = unsafe { take_c_string(err_ptr) };
+
+        unsafe { obs_mac_aac_destroy(aac) };
+        let count = unsafe { Box::from_raw(emitted) }.load(Ordering::Relaxed);
+        assert!(count >= 2, "expected >= 2 AAC packets after flush, got {count}");
+    }
 }

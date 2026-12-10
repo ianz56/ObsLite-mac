@@ -64,20 +64,21 @@ private final class StereoResampler {
         if format.mSampleRate == srcFormat.mSampleRate &&
             format.mChannelsPerFrame == srcFormat.mChannelsPerFrame &&
             format.mFormatFlags == srcFormat.mFormatFlags &&
-            format.mBitsPerChannel == srcFormat.mBitsPerChannel
+            format.mBitsPerChannel == srcFormat.mBitsPerChannel &&
+            format.mBytesPerFrame == srcFormat.mBytesPerFrame
         {
             return
         }
-        srcFormat = format
         try rebuildConverter(for: format)
+        srcFormat = format
     }
 
     private func rebuildConverter(for format: AudioStreamBasicDescription) throws {
-        if let converter {
-            AudioConverterDispose(converter)
-            self.converter = nil
-        }
         guard abs(format.mSampleRate - 48_000.0) >= 0.5 else {
+            if let converter {
+                AudioConverterDispose(converter)
+                self.converter = nil
+            }
             return
         }
         var inDesc = AudioStreamBasicDescription(
@@ -111,7 +112,20 @@ private final class StereoResampler {
                 userInfo: [NSLocalizedDescriptionKey: "AudioConverterNew failed (\(status))"]
             )
         }
+        if let old = self.converter {
+            AudioConverterDispose(old)
+        }
         self.converter = conv
+    }
+
+    @inline(__always)
+    private static func readSigned24Packed(_ ptr: UnsafePointer<UInt8>, index: Int) -> Float {
+        let off = index * 3
+        let b0 = Int32(ptr[off])
+        let b1 = Int32(ptr[off + 1]) << 8
+        let b2 = Int32(Int8(bitPattern: ptr[off + 2])) << 16
+        let sample = b0 | b1 | b2
+        return Float(sample) * (1.0 / 8_388_608.0)
     }
 
     func process(
@@ -135,7 +149,15 @@ private final class StereoResampler {
             let leftBuf = abl[0]
             let rightBuf = abl.count >= 2 ? abl[1] : abl[0]
             guard let lPtr = leftBuf.mData, let rPtr = rightBuf.mData else { return }
-            let bytesPerSample = max(1, bits / 8)
+            let defaultBytesPerSample = max(1, (bits + 7) / 8)
+            let bytesPerSample: Int
+            if bits == 24 && srcFormat.mBytesPerFrame == 4 {
+                bytesPerSample = 4
+            } else if bits == 24 && Int(leftBuf.mDataByteSize) >= frameCount * 4 && srcFormat.mBytesPerFrame == 0 {
+                bytesPerSample = 4
+            } else {
+                bytesPerSample = defaultBytesPerSample
+            }
             let lCount = Int(leftBuf.mDataByteSize) / bytesPerSample
             let rCount = Int(rightBuf.mDataByteSize) / bytesPerSample
             let frames = min(frameCount, min(lCount, rCount))
@@ -156,7 +178,14 @@ private final class StereoResampler {
                     scratchStereo[i * 2] = Float(l[i]) * scale
                     scratchStereo[i * 2 + 1] = Float(r[i]) * scale
                 }
-            } else if isSignedInt && bits == 32 {
+            } else if isSignedInt && bits == 24 && bytesPerSample == 3 {
+                let l = lPtr.assumingMemoryBound(to: UInt8.self)
+                let r = rPtr.assumingMemoryBound(to: UInt8.self)
+                for i in 0..<frames {
+                    scratchStereo[i * 2] = Self.readSigned24Packed(l, index: i)
+                    scratchStereo[i * 2 + 1] = Self.readSigned24Packed(r, index: i)
+                }
+            } else if isSignedInt && (bits == 32 || (bits == 24 && bytesPerSample == 4)) {
                 let l = lPtr.assumingMemoryBound(to: Int32.self)
                 let r = rPtr.assumingMemoryBound(to: Int32.self)
                 let scale: Float = 1.0 / 2147483648.0
@@ -173,8 +202,12 @@ private final class StereoResampler {
             let buf = abl[0]
             guard let ptr = buf.mData else { return }
             let channels = max(1, Int(srcFormat.mChannelsPerFrame))
-            let bytesPerSample = max(1, bits / 8)
-            let availableFrames = Int(buf.mDataByteSize) / (bytesPerSample * channels)
+            let defaultBytesPerSample = max(1, (bits + 7) / 8)
+            let frameStride = srcFormat.mBytesPerFrame > 0
+                ? Int(srcFormat.mBytesPerFrame)
+                : (defaultBytesPerSample * channels)
+            let bytesPerSample = max(1, frameStride / channels)
+            let availableFrames = Int(buf.mDataByteSize) / max(1, frameStride)
             let frames = min(frameCount, availableFrames)
             guard frames > 0 else { return }
 
@@ -207,7 +240,21 @@ private final class StereoResampler {
                         scratchStereo[i * 2 + 1] = Float(samples[i * channels + 1]) * scale
                     }
                 }
-            } else if isSignedInt && bits == 32 {
+            } else if isSignedInt && bits == 24 && bytesPerSample == 3 {
+                let samples = ptr.assumingMemoryBound(to: UInt8.self)
+                if channels == 1 {
+                    for i in 0..<frames {
+                        let s = Self.readSigned24Packed(samples, index: i)
+                        scratchStereo[i * 2] = s
+                        scratchStereo[i * 2 + 1] = s
+                    }
+                } else {
+                    for i in 0..<frames {
+                        scratchStereo[i * 2] = Self.readSigned24Packed(samples, index: i * channels)
+                        scratchStereo[i * 2 + 1] = Self.readSigned24Packed(samples, index: i * channels + 1)
+                    }
+                }
+            } else if isSignedInt && (bits == 32 || (bits == 24 && bytesPerSample == 4)) {
                 let samples = ptr.assumingMemoryBound(to: Int32.self)
                 let scale: Float = 1.0 / 2147483648.0
                 if channels == 1 {
@@ -246,69 +293,65 @@ private final class StereoResampler {
             outStereo = [Float](repeating: 0, count: maxOutFrames * 2)
         }
 
-        final class InputFeed {
+        struct InputFeed {
             let ptr: UnsafePointer<Float>
             let totalFrames: Int
             var offsetFrames: Int = 0
-
-            init(ptr: UnsafePointer<Float>, totalFrames: Int) {
-                self.ptr = ptr
-                self.totalFrames = totalFrames
-            }
         }
 
         scratchStereo.withUnsafeBufferPointer { inBuf in
             guard let inBase = inBuf.baseAddress else { return }
-            let feed = InputFeed(ptr: inBase, totalFrames: frames)
-            let feedPtr = Unmanaged.passUnretained(feed).toOpaque()
+            var feed = InputFeed(ptr: inBase, totalFrames: frames)
 
             while feed.offsetFrames < feed.totalFrames {
                 var packetCount = UInt32(maxOutFrames)
-                let status = outStereo.withUnsafeMutableBufferPointer { outBuf -> OSStatus in
-                    guard let outBase = outBuf.baseAddress else { return kAudioConverterErr_UnspecifiedError }
-                    var outList = AudioBufferList(
-                        mNumberBuffers: 1,
-                        mBuffers: AudioBuffer(
-                            mNumberChannels: 2,
-                            mDataByteSize: UInt32(maxOutFrames * 8),
-                            mData: UnsafeMutableRawPointer(outBase)
+                let status = withUnsafeMutablePointer(to: &feed) { feedPtr in
+                    outStereo.withUnsafeMutableBufferPointer { outBuf -> OSStatus in
+                        guard let outBase = outBuf.baseAddress else { return kAudioConverterErr_UnspecifiedError }
+                        var outList = AudioBufferList(
+                            mNumberBuffers: 1,
+                            mBuffers: AudioBuffer(
+                                mNumberChannels: 2,
+                                mDataByteSize: UInt32(maxOutFrames * 8),
+                                mData: UnsafeMutableRawPointer(outBase)
+                            )
                         )
-                    )
-                    return AudioConverterFillComplexBuffer(
-                        converter,
-                        { _, ioNumberDataPackets, ioData, _, inUserData -> OSStatus in
-                            guard let inUserData else {
-                                ioNumberDataPackets.pointee = 0
-                                return OSStatus(0x6E65_6564)
-                            }
-                            let feed = Unmanaged<InputFeed>.fromOpaque(inUserData).takeUnretainedValue()
-                            let remaining = feed.totalFrames - feed.offsetFrames
-                            if remaining <= 0 {
-                                ioNumberDataPackets.pointee = 0
+                        return AudioConverterFillComplexBuffer(
+                            converter,
+                            { _, ioNumberDataPackets, ioData, _, inUserData -> OSStatus in
+                                guard let inUserData else {
+                                    ioNumberDataPackets.pointee = 0
+                                    return OSStatus(0x6E65_6564)
+                                }
+                                let feed = inUserData.assumingMemoryBound(to: InputFeed.self)
+                                let remaining = feed.pointee.totalFrames - feed.pointee.offsetFrames
+                                if remaining <= 0 {
+                                    ioNumberDataPackets.pointee = 0
+                                    let abl = UnsafeMutableAudioBufferListPointer(ioData)
+                                    if abl.count > 0 {
+                                        abl[0].mData = nil
+                                        abl[0].mDataByteSize = 0
+                                    }
+                                    return OSStatus(0x6E65_6564)
+                                }
+                                let toProvide = min(remaining, Int(ioNumberDataPackets.pointee))
+                                let startPtr = feed.pointee.ptr.advanced(by: feed.pointee.offsetFrames * 2)
+                                feed.pointee.offsetFrames += toProvide
+                                ioNumberDataPackets.pointee = UInt32(toProvide)
                                 let abl = UnsafeMutableAudioBufferListPointer(ioData)
                                 if abl.count > 0 {
-                                    abl[0].mData = nil
-                                    abl[0].mDataByteSize = 0
+                                    abl[0].mNumberChannels = 2
+                                    abl[0].mData = UnsafeMutableRawPointer(mutating: startPtr)
+                                    abl[0].mDataByteSize = UInt32(toProvide * 8)
                                 }
-                                return OSStatus(0x6E65_6564)
-                            }
-                            let toProvide = min(remaining, Int(ioNumberDataPackets.pointee))
-                            let startPtr = feed.ptr.advanced(by: feed.offsetFrames * 2)
-                            feed.offsetFrames += toProvide
-                            ioNumberDataPackets.pointee = UInt32(toProvide)
-                            let abl = UnsafeMutableAudioBufferListPointer(ioData)
-                            if abl.count > 0 {
-                                abl[0].mNumberChannels = 2
-                                abl[0].mData = UnsafeMutableRawPointer(mutating: startPtr)
-                                abl[0].mDataByteSize = UInt32(toProvide * 8)
-                            }
-                            return noErr
-                        },
-                        feedPtr,
-                        &packetCount,
-                        &outList,
-                        nil
-                    )
+                                return noErr
+                            },
+                            UnsafeMutableRawPointer(feedPtr),
+                            &packetCount,
+                            &outList,
+                            nil
+                        )
+                    }
                 }
                 if packetCount > 0 {
                     let count = Int(packetCount) * 2
@@ -324,6 +367,97 @@ private final class StereoResampler {
             }
         }
     }
+}
+
+@_cdecl("obs_mac_test_resample_run")
+public func obs_mac_test_resample_run(
+    _ sampleRate: Float64,
+    _ channels: UInt32,
+    _ bitsPerChannel: UInt32,
+    _ isFloat: Bool,
+    _ isNonInterleaved: Bool,
+    _ rawBytes: UnsafePointer<UInt8>?,
+    _ totalBytes: Int,
+    _ chunkFrames: Int,
+    _ ctx: UnsafeMutableRawPointer?,
+    _ onSamples: ObsMacAudioSamplesCb?
+) -> Bool {
+    guard let rawBytes, let onSamples, totalBytes > 0, chunkFrames > 0, channels > 0 else {
+        return false
+    }
+    var flags: AudioFormatFlags = kAudioFormatFlagIsPacked
+    if isFloat {
+        flags |= kAudioFormatFlagIsFloat
+    } else {
+        flags |= kAudioFormatFlagIsSignedInteger
+    }
+    if isNonInterleaved {
+        flags |= kAudioFormatFlagIsNonInterleaved
+    }
+    let bytesPerSample = max(1, Int((bitsPerChannel + 7) / 8))
+    let bytesPerFrame = isNonInterleaved ? UInt32(bytesPerSample) : UInt32(bytesPerSample * Int(channels))
+    let asbd = AudioStreamBasicDescription(
+        mSampleRate: sampleRate,
+        mFormatID: kAudioFormatLinearPCM,
+        mFormatFlags: flags,
+        mBytesPerPacket: bytesPerFrame,
+        mFramesPerPacket: 1,
+        mBytesPerFrame: bytesPerFrame,
+        mChannelsPerFrame: channels,
+        mBitsPerChannel: bitsPerChannel,
+        mReserved: 0
+    )
+    guard let resampler = try? StereoResampler(format: asbd) else {
+        return false
+    }
+
+    let chCount = Int(channels)
+    if isNonInterleaved {
+        let totalFrames = totalBytes / (bytesPerSample * chCount)
+        let numBufs = chCount
+        let ablSize = MemoryLayout<AudioBufferList>.size + max(0, numBufs - 1) * MemoryLayout<AudioBuffer>.stride
+        let ablRaw = UnsafeMutableRawPointer.allocate(byteCount: ablSize, alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { ablRaw.deallocate() }
+        let ablPtr = ablRaw.assumingMemoryBound(to: AudioBufferList.self)
+        let planeBytesTotal = totalFrames * bytesPerSample
+
+        var offset = 0
+        while offset < totalFrames {
+            let n = min(chunkFrames, totalFrames - offset)
+            ablPtr.pointee.mNumberBuffers = UInt32(numBufs)
+            let abl = UnsafeMutableAudioBufferListPointer(ablPtr)
+            for c in 0..<numBufs {
+                abl[c].mNumberChannels = 1
+                abl[c].mDataByteSize = UInt32(n * bytesPerSample)
+                abl[c].mData = UnsafeMutableRawPointer(mutating: rawBytes.advanced(by: c * planeBytesTotal + offset * bytesPerSample))
+            }
+            resampler.process(abl: abl, frameCount: n) { ptr, count in
+                onSamples(ctx, ptr, count)
+            }
+            offset += n
+        }
+    } else {
+        let frameStride = bytesPerSample * chCount
+        let totalFrames = totalBytes / frameStride
+        var ablStorage = AudioBufferList(
+            mNumberBuffers: 1,
+            mBuffers: AudioBuffer(mNumberChannels: channels, mDataByteSize: 0, mData: nil)
+        )
+        var offset = 0
+        while offset < totalFrames {
+            let n = min(chunkFrames, totalFrames - offset)
+            ablStorage.mBuffers.mDataByteSize = UInt32(n * frameStride)
+            ablStorage.mBuffers.mData = UnsafeMutableRawPointer(mutating: rawBytes.advanced(by: offset * frameStride))
+            withUnsafeMutablePointer(to: &ablStorage) { ptr in
+                let abl = UnsafeMutableAudioBufferListPointer(ptr)
+                resampler.process(abl: abl, frameCount: n) { outPtr, count in
+                    onSamples(ctx, outPtr, count)
+                }
+            }
+            offset += n
+        }
+    }
+    return true
 }
 
 // MARK: - Core Audio Helpers
@@ -464,6 +598,8 @@ private final class ObsMacMicCapture {
     private var defaultListenerBlock: AudioObjectPropertyListenerBlock?
     private var aliveListenerBlock: AudioObjectPropertyListenerBlock?
     private var aliveListenerDeviceID: AudioDeviceID = kAudioObjectUnknown
+    private var rateListenerBlock: AudioObjectPropertyListenerBlock?
+    private var rateListenerDeviceID: AudioDeviceID = kAudioObjectUnknown
 
     init(
         targetUID: String?,
@@ -808,8 +944,13 @@ private final class ObsMacMicCapture {
             )
         }
 
+        self.audioUnit = unit
+        self.activeDeviceID = deviceID
+
         status = AudioOutputUnitStart(unit)
         guard status == noErr else {
+            self.audioUnit = nil
+            self.activeDeviceID = kAudioObjectUnknown
             AudioUnitUninitialize(unit)
             throw NSError(
                 domain: NSOSStatusErrorDomain,
@@ -819,8 +960,6 @@ private final class ObsMacMicCapture {
         }
 
         cleanupNeeded = false
-        self.audioUnit = unit
-        self.activeDeviceID = deviceID
         installAliveListener(for: deviceID)
     }
 
@@ -940,18 +1079,53 @@ private final class ObsMacMicCapture {
             aliveListenerBlock = block
             aliveListenerDeviceID = deviceID
         }
-    }
 
-    private func removeAliveListener() {
-        guard let block = aliveListenerBlock, aliveListenerDeviceID != kAudioObjectUnknown else { return }
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyDeviceIsAlive,
+        var rateAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        AudioObjectRemovePropertyListenerBlock(aliveListenerDeviceID, &address, controlQueue, block)
+        let rateBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.handleSampleRateChanged(deviceID: deviceID)
+        }
+        if AudioObjectAddPropertyListenerBlock(deviceID, &rateAddress, controlQueue, rateBlock) == noErr {
+            rateListenerBlock = rateBlock
+            rateListenerDeviceID = deviceID
+        }
+    }
+
+    private func removeAliveListener() {
+        if let block = aliveListenerBlock, aliveListenerDeviceID != kAudioObjectUnknown {
+            var address = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceIsAlive,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(aliveListenerDeviceID, &address, controlQueue, block)
+        }
         aliveListenerBlock = nil
         aliveListenerDeviceID = kAudioObjectUnknown
+
+        if let rateBlock = rateListenerBlock, rateListenerDeviceID != kAudioObjectUnknown {
+            var rateAddress = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyNominalSampleRate,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(rateListenerDeviceID, &rateAddress, controlQueue, rateBlock)
+        }
+        rateListenerBlock = nil
+        rateListenerDeviceID = kAudioObjectUnknown
+    }
+
+    private func handleSampleRateChanged(deviceID: AudioDeviceID) {
+        guard !isStopped(), deviceID == activeDeviceID, coreAudioDeviceIsAlive(deviceID) else { return }
+        do {
+            try openDevice(deviceID)
+        } catch {
+            teardownUnitLocked()
+            notifyEnded(error.localizedDescription)
+        }
     }
 
     private func handleDefaultDeviceChanged() {

@@ -150,6 +150,10 @@ pub fn capture(
     device_id: Option<&str>,
     shared: &InputShared,
 ) -> Result<(), Box<dyn Error>> {
+    let c_uid = match kind {
+        InputKind::Microphone => device_id.map(CString::new).transpose()?,
+        _ => None,
+    };
     let state = Box::new(AudioCallbackState {
         shared: shared as *const InputShared,
         start: Instant::now(),
@@ -161,7 +165,6 @@ pub fn capture(
     let mut err_ptr: *mut c_char = std::ptr::null_mut();
     let (backend, handle) = match kind {
         InputKind::Microphone => {
-            let c_uid = device_id.map(CString::new).transpose()?;
             let uid_ptr = c_uid.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
             // SAFETY: `ctx_ptr` is valid until freed below on failure or in `AudioStreamGuard::drop`;
             // `uid_ptr` is either null or valid NUL-terminated UTF-8; `err_ptr` receives a `strdup`
@@ -347,5 +350,137 @@ mod tests {
             vec![0.1, 0.2, 0.5, 0.6]
         );
         assert!(normalize_interleaved_to_stereo(&[0.1, 0.2], 0).is_empty());
+    }
+
+    fn run_native_resampler(
+        sample_rate: f64,
+        channels: u32,
+        bits_per_channel: u32,
+        is_float: bool,
+        is_non_interleaved: bool,
+        raw_bytes: &[u8],
+        chunk_frames: usize,
+    ) -> Vec<f32> {
+        unsafe extern "C" fn collect(ctx: *mut c_void, ptr: *const f32, count: usize) {
+            if ctx.is_null() || ptr.is_null() || count == 0 {
+                return;
+            }
+            let out = unsafe { &mut *ctx.cast::<Vec<f32>>() };
+            let slice = unsafe { std::slice::from_raw_parts(ptr, count) };
+            out.extend_from_slice(slice);
+        }
+
+        let mut out = Vec::<f32>::new();
+        let ok = unsafe {
+            ffi::obs_mac_test_resample_run(
+                sample_rate,
+                channels,
+                bits_per_channel,
+                is_float,
+                is_non_interleaved,
+                raw_bytes.as_ptr(),
+                raw_bytes.len(),
+                chunk_frames,
+                (&raw mut out).cast::<c_void>(),
+                collect,
+            )
+        };
+        assert!(ok, "obs_mac_test_resample_run failed");
+        out
+    }
+
+    #[test]
+    fn stereo_resampler_44100_to_48000_preserves_continuity_across_buffers() {
+        // 10 buffers * 441 frames = 4410 frames (0.10 s) at 44.1 kHz stereo F32 -> ~4800 frames at 48 kHz.
+        let frames = 4410usize;
+        let freq = 440.0f32;
+        let mut raw = Vec::with_capacity(frames * 8);
+        for i in 0..frames {
+            let s = (i as f32 * freq * std::f32::consts::TAU / 44_100.0).sin() * 0.5;
+            raw.extend_from_slice(&s.to_le_bytes());
+            raw.extend_from_slice(&(-s).to_le_bytes());
+        }
+
+        let out = run_native_resampler(44_100.0, 2, 32, true, false, &raw, 441);
+        assert_eq!(out.len() % 2, 0);
+        let out_frames = out.len() / 2;
+        assert!(
+            (4700..=4850).contains(&out_frames),
+            "expected ~4800 resampled frames, got {out_frames}"
+        );
+
+        // Verify no NaN/Inf and smooth frame-to-frame step across buffer boundaries (no clicks).
+        let max_step = 2.0 * std::f32::consts::PI * freq / 48_000.0 + 0.08;
+        let mut prev_l = out[0];
+        for pair in out.as_chunks::<2>().0.iter().skip(1) {
+            assert!(pair[0].is_finite() && pair[1].is_finite());
+            assert!((pair[0] + pair[1]).abs() < 1e-4, "L/R phase inverted check failed");
+            let diff = (pair[0] - prev_l).abs();
+            assert!(diff < max_step, "discontinuity/click detected: diff={diff} > {max_step}");
+            prev_l = pair[0];
+        }
+    }
+
+    #[test]
+    fn stereo_resampler_48k_passthrough_and_other_rates_and_pcm_formats() {
+        // 1. 48 kHz F32 stereo passthrough (exact equality)
+        let mut f32_48k = Vec::new();
+        let mut raw_f32 = Vec::new();
+        for i in 0..256 {
+            let l = ((i as f32) / 256.0) - 0.5;
+            let r = 0.25 - ((i as f32) / 512.0);
+            f32_48k.push(l);
+            f32_48k.push(r);
+            raw_f32.extend_from_slice(&l.to_le_bytes());
+            raw_f32.extend_from_slice(&r.to_le_bytes());
+        }
+        let passthrough = run_native_resampler(48_000.0, 2, 32, true, false, &raw_f32, 64);
+        assert_eq!(passthrough, f32_48k);
+
+        // 2. 96 kHz -> 48 kHz downsampling and 16 kHz -> 48 kHz upsampling (0.10 s each)
+        let raw_96k = vec![0u8; 9600 * 8];
+        let out_96k = run_native_resampler(96_000.0, 2, 32, true, false, &raw_96k, 960);
+        assert!(out_96k.iter().all(|&s| s == 0.0), "silence must remain silent");
+        assert!((4700..=4850).contains(&(out_96k.len() / 2)));
+
+        let raw_16k = vec![0u8; 1600 * 8];
+        let out_16k = run_native_resampler(16_000.0, 2, 32, true, false, &raw_16k, 160);
+        assert!(out_16k.iter().all(|&s| s == 0.0), "silence must remain silent");
+        assert!((4700..=4850).contains(&(out_16k.len() / 2)));
+
+        // 3. Non-interleaved planar mono S16LE -> stereo F32
+        let s16_mono: Vec<i16> = vec![16384, -16384, 0, 8192];
+        let mut raw_s16 = Vec::new();
+        for s in s16_mono {
+            raw_s16.extend_from_slice(&s.to_le_bytes());
+        }
+        let out_s16 = run_native_resampler(48_000.0, 1, 16, false, true, &raw_s16, 2);
+        assert_eq!(out_s16.len(), 8);
+        assert!((out_s16[0] - 0.5).abs() < 1e-4 && (out_s16[1] - 0.5).abs() < 1e-4);
+        assert!((out_s16[2] + 0.5).abs() < 1e-4 && (out_s16[3] + 0.5).abs() < 1e-4);
+
+        // 4. Signed 24-bit packed LE stereo -> F32
+        let val_pos: i32 = 4_194_304; // +0.5
+        let val_neg: i32 = -4_194_304; // -0.5
+        let mut raw_s24 = Vec::new();
+        for _ in 0..4 {
+            raw_s24.extend_from_slice(&val_pos.to_le_bytes()[..3]);
+            raw_s24.extend_from_slice(&val_neg.to_le_bytes()[..3]);
+        }
+        let out_s24 = run_native_resampler(48_000.0, 2, 24, false, false, &raw_s24, 4);
+        assert_eq!(out_s24.len(), 8);
+        assert!((out_s24[0] - 0.5).abs() < 1e-4 && (out_s24[1] + 0.5).abs() < 1e-4);
+
+        // 5. Signed 32-bit LE non-interleaved stereo -> F32
+        let mut raw_s32 = Vec::new();
+        for _ in 0..4 {
+            raw_s32.extend_from_slice(&(1_073_741_824i32).to_le_bytes());
+        }
+        for _ in 0..4 {
+            raw_s32.extend_from_slice(&(-1_073_741_824i32).to_le_bytes());
+        }
+        let out_s32 = run_native_resampler(48_000.0, 2, 32, false, true, &raw_s32, 4);
+        assert_eq!(out_s32.len(), 8);
+        assert!((out_s32[0] - 0.5).abs() < 1e-4 && (out_s32[1] + 0.5).abs() < 1e-4);
     }
 }
