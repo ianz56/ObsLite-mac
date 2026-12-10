@@ -167,6 +167,7 @@ fn package_script_and_workflows_pass_structural_checks() {
     let ci_yml = fs::read_to_string(root.join(".github/workflows/macos.yml"))
         .expect("read .github/workflows/macos.yml");
     for required in [
+        "branches: [feature/macos-port, main]",
         "rustfmt --edition 2024 --check",
         "cargo test --locked",
         "cargo clippy --locked --all-targets -- -D warnings",
@@ -178,12 +179,51 @@ fn package_script_and_workflows_pass_structural_checks() {
         "otool -arch all -L",
         "plutil -lint",
         "hdiutil verify",
+        "cargo-deny",
+        "zizmor",
     ] {
         assert!(
             ci_yml.contains(required),
             ".github/workflows/macos.yml missing expected token '{required}'"
         );
     }
+
+    for retired in [
+        ".github/workflows/ci.yml",
+        ".github/workflows/release-build.yml",
+        ".github/workflows/pages.yml",
+    ] {
+        assert!(
+            !root.join(retired).exists(),
+            "{retired} must be retired out of .github/workflows/"
+        );
+    }
+    for archived in [
+        ".github/workflows-upstream/ci.yml",
+        ".github/workflows-upstream/release-build.yml",
+        ".github/workflows-upstream/pages.yml",
+    ] {
+        assert!(
+            root.join(archived).is_file(),
+            "retired upstream workflow missing at {archived}"
+        );
+    }
+    for preserved in ["src/win", "src/linux", "installer", "packaging/flatpak"] {
+        assert!(
+            root.join(preserved).exists(),
+            "upstream directory {preserved} must remain preserved"
+        );
+    }
+
+    let codeql_yml = fs::read_to_string(root.join(".github/workflows/codeql.yml"))
+        .expect("read .github/workflows/codeql.yml");
+    assert!(codeql_yml.contains("os: macos-15"));
+    assert!(!codeql_yml.contains("windows-latest"));
+    assert!(!codeql_yml.contains("libgstreamer1.0-dev"));
+
+    let deny_toml = fs::read_to_string(root.join("deny.toml")).expect("read deny.toml");
+    assert!(deny_toml.contains("x86_64-apple-darwin"));
+    assert!(deny_toml.contains("aarch64-apple-darwin"));
 
     let release_yml = fs::read_to_string(root.join(".github/workflows/macos-release.yml"))
         .expect("read .github/workflows/macos-release.yml");
