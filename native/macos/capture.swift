@@ -111,11 +111,17 @@ private func obsMacFetchShareableContent(
     return (box.content, box.error)
 }
 
-private func obsMacScreenForDisplay(_ displayID: CGDirectDisplayID) -> NSScreen? {
-    let key = NSDeviceDescriptionKey("NSScreenNumber")
-    return NSScreen.screens.first { screen in
-        (screen.deviceDescription[key] as? NSNumber)?.uint32Value == displayID
+private func obsMacDisplayScaleFactor(_ displayID: CGDirectDisplayID) -> CGFloat {
+    if let mode = CGDisplayCopyDisplayMode(displayID), mode.pixelWidth > 0 {
+        let bounds = CGDisplayBounds(displayID)
+        if bounds.width > 0 {
+            return max(1.0, CGFloat(mode.pixelWidth) / bounds.width)
+        }
+        if mode.width > 0 {
+            return max(1.0, CGFloat(mode.pixelWidth) / CGFloat(mode.width))
+        }
     }
+    return 1.0
 }
 
 private func obsMacDisplayPixelSize(
@@ -126,7 +132,7 @@ private func obsMacDisplayPixelSize(
     if let mode = CGDisplayCopyDisplayMode(displayID), mode.pixelWidth > 0, mode.pixelHeight > 0 {
         return (UInt32(mode.pixelWidth), UInt32(mode.pixelHeight))
     }
-    let scale = obsMacScreenForDisplay(displayID)?.backingScaleFactor ?? 1.0
+    let scale = obsMacDisplayScaleFactor(displayID)
     let wide = CGDisplayPixelsWide(displayID)
     let high = CGDisplayPixelsHigh(displayID)
     if wide > 0 && high > 0 {
@@ -140,13 +146,18 @@ private func obsMacDisplayPixelSize(
 }
 
 private func obsMacDisplayName(_ displayID: CGDirectDisplayID) -> String {
-    if let screen = obsMacScreenForDisplay(displayID) {
-        let localized = screen.localizedName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !localized.isEmpty {
-            return localized
+    if Thread.isMainThread {
+        let key = NSDeviceDescriptionKey("NSScreenNumber")
+        if let screen = NSScreen.screens.first(where: {
+            ($0.deviceDescription[key] as? NSNumber)?.uint32Value == displayID
+        }) {
+            let localized = screen.localizedName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !localized.isEmpty {
+                return localized
+            }
         }
     }
-    return "Display"
+    return CGDisplayIsBuiltin(displayID) != 0 ? "Built-in Display" : "External Display"
 }
 
 private func obsMacActiveDisplayIDs() -> [CGDirectDisplayID] {
@@ -172,14 +183,9 @@ private func obsMacScaleFactorForWindowFrame(_ frame: CGRect) -> CGFloat {
     var displayID: CGDirectDisplayID = 0
     var count: UInt32 = 0
     if CGGetDisplaysWithRect(frame, 1, &displayID, &count) == .success, count > 0 {
-        if let screen = obsMacScreenForDisplay(displayID) {
-            return max(1.0, screen.backingScaleFactor)
-        }
+        return obsMacDisplayScaleFactor(displayID)
     }
-    if let mainScreen = NSScreen.main {
-        return max(1.0, mainScreen.backingScaleFactor)
-    }
-    return 1.0
+    return obsMacDisplayScaleFactor(CGMainDisplayID())
 }
 
 @_cdecl("obs_mac_screen_permission_preflight")
@@ -488,16 +494,23 @@ private final class ObsMacScCaptureSession: NSObject, SCStreamDelegate, SCStream
             targetW = max(2, w)
             targetH = max(2, h)
         } else if let rectRaw = info[.contentRect] {
-            let rectDict = rectRaw as! CFDictionary
+            let rectRef = rectRaw as CFTypeRef
+            guard CFGetTypeID(rectRef) == CFDictionaryGetTypeID() else {
+                return
+            }
+            let rectDict = unsafeBitCast(rectRef, to: CFDictionary.self)
             guard let rect = CGRect(dictionaryRepresentation: rectDict),
                   rect.width >= 2,
                   rect.height >= 2
             else {
                 return
             }
-            let scale = (info[.scaleFactor] as? CGFloat) ?? 1.0
-            targetW = UInt32(max(2, Int((rect.width * max(1.0, scale)).rounded())))
-            targetH = UInt32(max(2, Int((rect.height * max(1.0, scale)).rounded())))
+            let contentScale = max(0.01, (info[.contentScale] as? CGFloat) ?? 1.0)
+            let scale = max(1.0, (info[.scaleFactor] as? CGFloat) ?? 1.0)
+            let logicalW = rect.width / contentScale
+            let logicalH = rect.height / contentScale
+            targetW = UInt32(max(2, Int((logicalW * scale).rounded())))
+            targetH = UInt32(max(2, Int((logicalH * scale).rounded())))
         } else {
             return
         }
@@ -505,13 +518,15 @@ private final class ObsMacScCaptureSession: NSObject, SCStreamDelegate, SCStream
         guard targetW != configWidth || targetH != configHeight else { return }
         guard let activeStream = lock.withLock({ stopped ? nil : stream }) else { return }
 
-        configWidth = targetW
-        configHeight = targetH
         updatingConfig = true
         let updated = makeStreamConfig(width: targetW, height: targetH)
-        activeStream.updateConfiguration(updated) { [weak self] _ in
+        activeStream.updateConfiguration(updated) { [weak self] error in
             guard let self else { return }
             self.captureQueue.async {
+                if error == nil {
+                    self.configWidth = targetW
+                    self.configHeight = targetH
+                }
                 self.updatingConfig = false
             }
         }

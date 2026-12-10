@@ -1099,7 +1099,7 @@ unsafe fn take_c_bytes(ptr: *mut u8, len: usize) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::super::ffi::{
-        obs_mac_vt_backend_status, obs_mac_vt_create_with_mode, obs_mac_verify_mp4_avfoundation,
+        obs_mac_verify_mp4_avfoundation, obs_mac_vt_backend_status, obs_mac_vt_create_with_mode,
     };
     use super::*;
     use std::path::PathBuf;
@@ -1745,7 +1745,16 @@ mod tests {
             }
         }
 
-        let probe = |mode: i32, encode_test_frame: bool| -> (i32, Option<i32>, Option<String>, usize, bool, Option<String>) {
+        let probe = |mode: i32,
+                     encode_test_frame: bool|
+         -> (
+            i32,
+            Option<i32>,
+            Option<String>,
+            usize,
+            bool,
+            Option<String>,
+        ) {
             let stats = Box::into_raw(Box::new((AtomicUsize::new(0), AtomicBool::new(false))));
             let mut status_out: i32 = 0;
             let mut name_ptr: *mut c_char = std::ptr::null_mut();
@@ -1810,7 +1819,10 @@ mod tests {
             matches!(st0, 1..=4),
             "unexpected Auto init status {st0}, err={err0:?}"
         );
-        assert!(pkts0 >= 1 && avcc0, "Auto mode failed to emit keyframe+avcC");
+        assert!(
+            pkts0 >= 1 && avcc0,
+            "Auto mode failed to emit keyframe+avcC"
+        );
         assert!(name0.is_some());
         assert!(matches!(be0, Some(0..=2)));
 
@@ -1963,7 +1975,8 @@ mod tests {
                 &mut aac_err,
             )
         };
-        let asc = unsafe { take_c_bytes(cookie_ptr, cookie_len) }.unwrap_or_else(|| vec![0x11, 0x90]);
+        let asc =
+            unsafe { take_c_bytes(cookie_ptr, cookie_len) }.unwrap_or_else(|| vec![0x11, 0x90]);
         let aac_err_s = unsafe { take_c_string(aac_err) };
         assert!(!aac.is_null(), "aac create failed: {aac_err_s:?}");
 
@@ -2063,7 +2076,11 @@ mod tests {
             }
             at += sz;
         }
-        assert!(moofs.len() >= 4, "expected >= 4 fragments, got {}", moofs.len());
+        assert!(
+            moofs.len() >= 4,
+            "expected >= 4 fragments, got {}",
+            moofs.len()
+        );
 
         // 1. Clean defragment + AVFoundation real decode
         let clean_path = temp_mp4("real-clean");
@@ -2165,6 +2182,9 @@ mod tests {
 
         unsafe { obs_mac_aac_destroy(aac) };
         let count = unsafe { Box::from_raw(emitted) }.load(Ordering::Relaxed);
-        assert!(count >= 2, "expected >= 2 AAC packets after flush, got {count}");
+        assert!(
+            count >= 2,
+            "expected >= 2 AAC packets after flush, got {count}"
+        );
     }
 }

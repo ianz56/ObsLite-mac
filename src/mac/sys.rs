@@ -23,8 +23,15 @@ pub fn window_handle(cc: &eframe::CreationContext<'_>) -> Option<isize> {
     }
 }
 
-/// Keeps the window out of screen captures (`NSWindow.sharingType`).
+static HIDE_FROM_CAPTURE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn is_excluded_from_capture() -> bool {
+    HIDE_FROM_CAPTURE.load(Ordering::Acquire)
+}
+
+/// Keeps the window out of screen captures (`NSWindow.sharingType` + SCK process exclusion).
 pub fn exclude_from_capture(window: isize, exclude: bool) {
+    HIDE_FROM_CAPTURE.store(exclude, Ordering::Release);
     // SAFETY: `window` is the `NSView*` / `NSWindow*` from `window_handle`, resolved on the main queue.
     unsafe { ffi::obs_mac_window_exclude_from_capture(window as *mut c_void, exclude) };
 }
@@ -212,19 +219,40 @@ static INSTANCE: Mutex<Option<InstanceGuard>> = Mutex::new(None);
 static SHOW_WAITER: Mutex<Option<ShowWaiter>> = Mutex::new(None);
 static EXITING: AtomicBool = AtomicBool::new(false);
 
+fn instance_ipc_dir(uid: libc::uid_t) -> PathBuf {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    let candidate = std::env::temp_dir().join(format!("obs-lite-ipc-{uid}"));
+    // Reserve space for `/obs-lite-0123456789abcdef.sock` (32 bytes) inside sun_path (104 bytes).
+    let dir = if candidate.as_os_str().as_bytes().len() <= 68 {
+        candidate
+    } else {
+        PathBuf::from(format!("/tmp/obs-lite-ipc-{uid}"))
+    };
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    let _ = builder.create(&dir);
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    dir
+}
+
 fn instance_paths(settings: Option<&Path>) -> (PathBuf, PathBuf) {
-    let bytes = settings.unwrap_or(Path::new("")).as_os_str().as_bytes();
+    let normalized = settings
+        .map(|p| {
+            let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            resolved.to_string_lossy().to_lowercase()
+        })
+        .unwrap_or_default();
+    let bytes = normalized.as_bytes();
     // FNV-1a 64-bit hash: deterministic across processes and Rust versions.
     let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
     });
     // SAFETY: `getuid()` has no preconditions and always succeeds.
     let uid = unsafe { libc::getuid() };
-    let stem = format!("/tmp/obs-lite-{uid}-{hash:016x}");
-    (
-        PathBuf::from(format!("{stem}.lock")),
-        PathBuf::from(format!("{stem}.sock")),
-    )
+    let dir = instance_ipc_dir(uid);
+    let stem = dir.join(format!("obs-lite-{hash:016x}"));
+    (stem.with_extension("lock"), stem.with_extension("sock"))
 }
 
 fn make_sockaddr_un(path: &Path) -> Option<(libc::sockaddr_un, libc::socklen_t)> {
@@ -309,38 +337,77 @@ fn send_show_request(sock_path: &Path) {
     }
 }
 
+fn set_nonblock(fd: libc::c_int) {
+    // SAFETY: `fd` is a valid open file descriptor.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+}
+
+fn acquire_flock_matching_inode(lock_path: &Path) -> Result<libc::c_int, bool> {
+    let Ok(c_lock) = CString::new(lock_path.as_os_str().as_bytes()) else {
+        return Err(true);
+    };
+    for _ in 0..8 {
+        // SAFETY: `c_lock` is a valid NUL-terminated path string; mode is passed as `c_uint`.
+        let lock_fd = unsafe {
+            libc::open(
+                c_lock.as_ptr(),
+                libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                0o600 as libc::c_uint,
+            )
+        };
+        if lock_fd < 0 {
+            return Err(true);
+        }
+        // SAFETY: `lock_fd` is a valid open file descriptor.
+        if unsafe { libc::flock(lock_fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let err = std::io::Error::last_os_error().raw_os_error();
+            // SAFETY: `lock_fd` is closed before returning.
+            unsafe { libc::close(lock_fd) };
+            if matches!(err, Some(e) if e == libc::EWOULDBLOCK || e == libc::EAGAIN) {
+                return Err(false);
+            }
+            return Err(true);
+        }
+        // Verify the locked descriptor still matches the directory entry to close the flock+unlink race.
+        let mut fd_stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
+        let mut path_stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
+        // SAFETY: both stat buffers and `c_lock`/`lock_fd` are valid.
+        let same_inode = unsafe {
+            libc::fstat(lock_fd, fd_stat.as_mut_ptr()) == 0
+                && libc::lstat(c_lock.as_ptr(), path_stat.as_mut_ptr()) == 0
+                && fd_stat.assume_init().st_ino == path_stat.assume_init().st_ino
+                && fd_stat.assume_init().st_dev == path_stat.assume_init().st_dev
+        };
+        if same_inode {
+            return Ok(lock_fd);
+        }
+        // SAFETY: locked descriptor was unlinked concurrently; close and retry on the current path.
+        unsafe { libc::close(lock_fd) };
+    }
+    Err(true)
+}
+
 /// Whether this is the only Obs Lite running with the settings at `settings`.
 ///
-/// Uses a dedicated `/tmp/obs-lite-<uid>-<hash>.lock` + `.sock` pair (separate from
+/// Uses a dedicated per-user `0700` directory with `.lock` + `.sock` pair (separate from
 /// `config::first_instance()`'s `instance.lock`) so the first instance can be asked to show its
 /// window on a second launch.
 pub fn single_instance(settings: Option<&Path>) -> bool {
     let (lock_path, sock_path) = instance_paths(settings);
-    let Ok(c_lock) = CString::new(lock_path.as_os_str().as_bytes()) else {
-        return true;
-    };
-    // SAFETY: `c_lock` is a valid NUL-terminated path string; mode is passed as `c_uint`.
-    let lock_fd = unsafe {
-        libc::open(
-            c_lock.as_ptr(),
-            libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC,
-            0o600 as libc::c_uint,
-        )
-    };
-    if lock_fd < 0 {
-        return true;
-    }
-    // SAFETY: `lock_fd` is a valid open file descriptor.
-    if unsafe { libc::flock(lock_fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let err = std::io::Error::last_os_error().raw_os_error();
-        // SAFETY: `lock_fd` is closed before returning.
-        unsafe { libc::close(lock_fd) };
-        if matches!(err, Some(e) if e == libc::EWOULDBLOCK || e == libc::EAGAIN) {
-            send_show_request(&sock_path);
-            return false;
+    let lock_fd = match acquire_flock_matching_inode(&lock_path) {
+        Ok(fd) => fd,
+        Err(is_first) => {
+            if !is_first {
+                send_show_request(&sock_path);
+            }
+            return is_first;
         }
-        return true;
-    }
+    };
 
     // We hold `flock`: safely unlink any stale socket file left by an earlier crash.
     let _ = std::fs::remove_file(&sock_path);
@@ -360,6 +427,7 @@ pub fn single_instance(settings: Option<&Path>) -> bool {
         return true;
     }
     set_cloexec(listener_fd);
+    set_nonblock(listener_fd);
 
     // SAFETY: `listener_fd` is open and `addr` is a valid `sockaddr_un` of length `addr_len`.
     let bound = unsafe { libc::bind(listener_fd, (&raw const addr).cast(), addr_len) } == 0

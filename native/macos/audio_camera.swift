@@ -1680,8 +1680,6 @@ private final class ObsMacCameraCapture: NSObject, AVCaptureVideoDataOutputSampl
             )
         }
 
-        configureBestFormat(for: device)
-
         let input = try AVCaptureDeviceInput(device: device)
         let output = AVCaptureVideoDataOutput()
         output.videoSettings = [
@@ -1714,6 +1712,10 @@ private final class ObsMacCameraCapture: NSObject, AVCaptureVideoDataOutputSampl
                 }
             }
             session.commitConfiguration()
+            if configError == nil {
+                // Configure device format after sessionPreset / addInput so .high does not override it.
+                configureBestFormat(for: device)
+            }
         }
 
         if let configError {
@@ -1899,8 +1901,8 @@ private final class ObsMacCameraCapture: NSObject, AVCaptureVideoDataOutputSampl
     ) {
         guard !isStopped() else { return }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-
-        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        guard CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA else { return }
+        guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else { return }
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
         guard let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }

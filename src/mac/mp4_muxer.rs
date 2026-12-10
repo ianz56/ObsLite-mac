@@ -271,11 +271,15 @@ fn flush_locked(state: &mut Mp4State) -> Result<(), String> {
     out.extend_from_slice(b"mdat");
     for s in &state.video_samples {
         out.extend_from_slice(&s.data);
-        state.video_decode_time = state.video_decode_time.saturating_add(u64::from(s.duration));
+        state.video_decode_time = state
+            .video_decode_time
+            .saturating_add(u64::from(s.duration));
     }
     for s in &state.audio_samples {
         out.extend_from_slice(&s.data);
-        state.audio_decode_time = state.audio_decode_time.saturating_add(u64::from(s.duration));
+        state.audio_decode_time = state
+            .audio_decode_time
+            .saturating_add(u64::from(s.duration));
     }
 
     file.write_all(&out).map_err(|e| e.to_string())?;
@@ -870,13 +874,19 @@ mod tests {
         let body = &esds_box[12..];
         assert_eq!(body[0], 0x03); // ES_Descriptor
         // payload len > 127 => 2-byte expandable length with MSB set on first byte
-        assert!(body[1] & 0x80 != 0, "expected continuation bit on ES_Descriptor length");
+        assert!(
+            body[1] & 0x80 != 0,
+            "expected continuation bit on ES_Descriptor length"
+        );
         let es_len = (((body[1] & 0x7F) as usize) << 7) | (body[2] as usize);
         assert_eq!(3 + es_len, body.len());
 
         // DecoderConfigDescriptor starts at offset 3 + 3 = 6
         assert_eq!(body[6], 0x04);
-        assert!(body[7] & 0x80 != 0, "expected continuation bit on DecoderConfigDescriptor length");
+        assert!(
+            body[7] & 0x80 != 0,
+            "expected continuation bit on DecoderConfigDescriptor length"
+        );
         let dcd_len = (((body[7] & 0x7F) as usize) << 7) | (body[8] as usize);
         assert_eq!(dcd_len, 13 + 2 + 120);
 
@@ -951,7 +961,8 @@ mod tests {
         use std::io::Read;
         let mut f = File::open(&path).unwrap();
         let file_len = f.metadata().unwrap().len();
-        f.seek(SeekFrom::Start(file_len.saturating_sub(4096))).unwrap();
+        f.seek(SeekFrom::Start(file_len.saturating_sub(4096)))
+            .unwrap();
         let mut tail = Vec::new();
         f.read_to_end(&mut tail).unwrap();
         assert!(

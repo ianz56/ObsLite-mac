@@ -414,9 +414,15 @@ mod tests {
         let mut prev_l = out[0];
         for pair in out.as_chunks::<2>().0.iter().skip(1) {
             assert!(pair[0].is_finite() && pair[1].is_finite());
-            assert!((pair[0] + pair[1]).abs() < 1e-4, "L/R phase inverted check failed");
+            assert!(
+                (pair[0] + pair[1]).abs() < 1e-4,
+                "L/R phase inverted check failed"
+            );
             let diff = (pair[0] - prev_l).abs();
-            assert!(diff < max_step, "discontinuity/click detected: diff={diff} > {max_step}");
+            assert!(
+                diff < max_step,
+                "discontinuity/click detected: diff={diff} > {max_step}"
+            );
             prev_l = pair[0];
         }
     }
@@ -440,12 +446,18 @@ mod tests {
         // 2. 96 kHz -> 48 kHz downsampling and 16 kHz -> 48 kHz upsampling (0.10 s each)
         let raw_96k = vec![0u8; 9600 * 8];
         let out_96k = run_native_resampler(96_000.0, 2, 32, true, false, &raw_96k, 960);
-        assert!(out_96k.iter().all(|&s| s == 0.0), "silence must remain silent");
+        assert!(
+            out_96k.iter().all(|&s| s == 0.0),
+            "silence must remain silent"
+        );
         assert!((4700..=4850).contains(&(out_96k.len() / 2)));
 
         let raw_16k = vec![0u8; 1600 * 8];
         let out_16k = run_native_resampler(16_000.0, 2, 32, true, false, &raw_16k, 160);
-        assert!(out_16k.iter().all(|&s| s == 0.0), "silence must remain silent");
+        assert!(
+            out_16k.iter().all(|&s| s == 0.0),
+            "silence must remain silent"
+        );
         assert!((4700..=4850).contains(&(out_16k.len() / 2)));
 
         // 3. Non-interleaved planar mono S16LE -> stereo F32

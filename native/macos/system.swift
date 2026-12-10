@@ -289,6 +289,10 @@ private final class ObsMacFlashController {
             panel.setContentSize(NSSize(width: width, height: height))
         }
 
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.0
+            panel.animator().alphaValue = 1.0
+        }
         panel.alphaValue = 1.0
         panel.orderFrontRegardless()
 
@@ -378,6 +382,20 @@ public func obs_mac_flash(_ text: UnsafePointer<CChar>?, _ on: Bool) {
 
 private var obsMacNotifyAuthRequested = false
 
+private final class ObsMacNotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
+    static let shared = ObsMacNotificationDelegate()
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        _ = center
+        _ = notification
+        completionHandler([.banner])
+    }
+}
+
 @_cdecl("obs_mac_notify")
 public func obs_mac_notify(_ text: UnsafePointer<CChar>?) {
     guard let text else { return }
@@ -386,6 +404,9 @@ public func obs_mac_notify(_ text: UnsafePointer<CChar>?) {
 
     DispatchQueue.main.async {
         let center = UNUserNotificationCenter.current()
+        if center.delegate == nil {
+            center.delegate = ObsMacNotificationDelegate.shared
+        }
         let post = {
             let content = UNMutableNotificationContent()
             content.title = "Obs Lite"
