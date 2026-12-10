@@ -189,6 +189,7 @@ fn package_script_and_workflows_pass_structural_checks() {
         .expect("read .github/workflows/macos-release.yml");
     for required in [
         "workflow_dispatch",
+        "ubuntu-24.04",
         "x86_64-apple-darwin",
         "aarch64-apple-darwin",
         "MACOSX_DEPLOYMENT_TARGET: \"13.0\"",
@@ -196,6 +197,8 @@ fn package_script_and_workflows_pass_structural_checks() {
         "packaging/macos/package.sh",
         "MACOS_CERT_P12",
         "MACOS_NOTARY_KEY",
+        "name: macos-universal",
+        "name: macos-sbom",
         "SHA256SUMS",
         "actions/attest",
     ] {
@@ -204,6 +207,10 @@ fn package_script_and_workflows_pass_structural_checks() {
             ".github/workflows/macos-release.yml missing expected token '{required}'"
         );
     }
+    assert!(
+        !release_yml.contains("merge-multiple: true"),
+        "macos-release.yml checksums job must not download intermediate thin artifacts"
+    );
 }
 
 #[test]

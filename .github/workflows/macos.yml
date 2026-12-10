@@ -2,7 +2,7 @@ name: macOS CI
 
 on:
   push:
-    branches: [feature/macos-port, main]
+    branches: [feature/macos-port, feature/gate3-hardening, main]
   pull_request:
   workflow_dispatch:
 
