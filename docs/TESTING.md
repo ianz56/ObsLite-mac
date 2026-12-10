@@ -1317,9 +1317,16 @@ from 0.9.8 to 0.9.9 (only possible once 0.9.9 is published).
 
 ## macOS (`ObsLite-mac`, `feature/macos-port`)
 
+> **macOS-Only CI/CD Policy:** `ObsLite-mac` is an unofficial macOS-focused fork of `25Dark25/ObsLite`
+> supporting Intel (`x86_64`) and Apple Silicon (`arm64`) as a Universal `.app`/`.dmg` targeting
+> macOS 13.0+. Windows/Linux source code and shared upstream modules are preserved for upstream
+> synchronization (`upstream-sync/YYYY-MM-DD` branches from read-only `25Dark25/ObsLite`), while
+> inherited Windows/Linux CI/CD workflows are retired in `.github/workflows-upstream/` and this fork
+> does not build or release Windows/Linux applications.
+
 ### Automated macOS Tests
 
-Run by CI on every push to `feature/macos-port`/`main` and every pull request via `.github/workflows/macos.yml` (`macos-15-intel` for `x86_64-apple-darwin` and `macos-15` for `aarch64-apple-darwin`, Rust `1.95` and `stable`):
+Run by `.github/workflows/macos.yml` on pushes to `feature/macos-port`/`main`, pull requests targeting `feature/macos-port`/`main`, and `workflow_dispatch` (`macos-15-intel` for `x86_64-apple-darwin` and `macos-15` for `aarch64-apple-darwin`, Rust `1.95` and `stable`, plus macOS-scoped `cargo-deny` and `zizmor` security linting):
 
 ```sh
 cargo test --locked

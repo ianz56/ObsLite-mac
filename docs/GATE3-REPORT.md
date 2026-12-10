@@ -5,8 +5,8 @@
 - **Verified Fork (`origin`)**: `https://github.com/ianz56/ObsLite-mac.git`
 - **Upstream (`upstream`)**: `https://github.com/25Dark25/ObsLite.git` (`no_push`, read-only reference)
 - **Base Port Branch**: `feature/macos-port` (untouched at baseline `d16b103`)
-- **Gate 3 Branch**: `feature/gate3-hardening` (`main` untouched)
-- **Scope Hygiene**: Zero modifications to `src/win/`, `src/linux/`, `installer/`, `packaging/flatpak/`, `.github/workflows/ci.yml`, `.github/workflows/release-build.yml`, or `Cargo.lock`.
+- **Gate 3 Branch**: `feature/gate3-hardening` (`main` untouched; PR #2 kept Draft)
+- **Fork Strategy & Scope Hygiene**: `ObsLite-mac` is an unofficial macOS-focused fork building, testing, packaging, and releasing exclusively for macOS (`x86_64` + `arm64`, Universal `.app`/`.dmg`, minimum macOS 13.0) independently of upstream. Windows/Linux source code (`src/win/`, `src/linux/`, `installer/`, `packaging/flatpak/`) and shared upstream modules remain completely intact for upstream synchronization (`upstream-sync/YYYY-MM-DD` branches), while inherited Windows/Linux workflows (`ci.yml`, `release-build.yml`, `pages.yml`) are retired in `.github/workflows-upstream/`.
 
 ## 2. Starting and Code-Fix Commit SHAs
 - **Starting Baseline SHA (`feature/macos-port`)**: `d16b1039d1f0f7a9656e0245e2e58ebec3b0753e` (`d16b103`)

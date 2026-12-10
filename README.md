@@ -2,10 +2,14 @@
 
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/17716/badge)](https://www.bestpractices.dev/projects/17716)
 
-> **macOS Port (`ObsLite-mac`):** This repository (`ianz56/ObsLite-mac`) is an independent
-> native macOS port of upstream [25Dark25/ObsLite](https://github.com/25Dark25/ObsLite).
-> macOS builds and releases are published from this fork's
-> [Releases](https://github.com/ianz56/ObsLite-mac/releases).
+> **macOS-Focused Unofficial Fork (`ObsLite-mac`):** `ianz56/ObsLite-mac` is an unofficial,
+> macOS-focused fork of upstream [25Dark25/ObsLite](https://github.com/25Dark25/ObsLite).
+> It builds, tests, packages, and releases **exclusively for macOS** (Intel `x86_64` and Apple
+> Silicon `arm64` Universal `.app`/`.dmg`, minimum deployment target **macOS 13.0**) independently
+> of upstream. Windows/Linux source code (`src/win/`, `src/linux/`, `installer/`,
+> `packaging/flatpak/`) and shared modules are intentionally preserved for ongoing upstream
+> compatibility and synchronization, while inherited Windows/Linux CI/CD workflows are retired in
+> [`.github/workflows-upstream/`](.github/workflows-upstream/).
 
 Lightweight screen recorder for Windows, Linux, and macOS, a small alternative to OBS Studio for recording:
 on Windows a single ~8 MB `.exe`, on Linux a ~4 MB Flatpak, and on macOS a native universal `.app`/`.dmg` (`x86_64` + `arm64`), with no bundled browser. The interface
@@ -341,6 +345,11 @@ Recordings are named after their start time (`2026-10-16 13-45-02.mp4`) and scre
   status bar says so at start-up).
 
 ## macOS
+
+`ObsLite-mac` maintains an active macOS-only CI/CD pipeline (`.github/workflows/macos.yml` and
+`.github/workflows/macos-release.yml`) while preserving upstream Windows/Linux source code and
+shared abstractions for periodic upstream synchronization (`upstream-sync/YYYY-MM-DD` branches
+sourced from read-only `25Dark25/ObsLite`).
 
 The macOS port implements the shared `crate::platform` interface using native Apple frameworks via
 a compiled Swift static bridge (`native/macos/*.swift`) linked into Rust (`src/mac/*.rs`).
