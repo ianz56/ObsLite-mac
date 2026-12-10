@@ -3,7 +3,10 @@ name: CI
 on:
   push:
     branches: [main]
+  # Windows/Linux, installer, Flatpak and dependency-wide CI remain enabled for PRs
+  # targeting main. macOS port PRs target feature/macos-port and are validated by macos.yml.
   pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
