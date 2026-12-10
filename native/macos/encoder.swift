@@ -703,7 +703,8 @@ private final class AACEncoderState {
     var inputSliceStart: Int = 0
     var inputSliceEnd: Int = 0
     var isFlushing: Bool = false
-    var scratchInputBuffer: [UInt8] = []
+    var scratchInputPtr: UnsafeMutableRawPointer?
+    var scratchInputCap: Int = 0
     var outputBuffer: [UInt8]
 
     init(
@@ -719,6 +720,10 @@ private final class AACEncoderState {
         self.outputBuffer = [UInt8](repeating: 0, count: self.maxOutputPacketSize)
     }
 
+    deinit {
+        scratchInputPtr?.deallocate()
+    }
+
     func encodeAvailable(flushing: Bool) -> OSStatus {
         self.isFlushing = flushing
         let wholeBytes = (pendingPcm.count / aacChunkBytes) * aacChunkBytes
@@ -727,12 +732,22 @@ private final class AACEncoderState {
         }
 
         if wholeBytes > 0 {
-            scratchInputBuffer = Array(pendingPcm[0..<wholeBytes])
+            if scratchInputPtr == nil || scratchInputCap < wholeBytes {
+                scratchInputPtr?.deallocate()
+                scratchInputPtr = UnsafeMutableRawPointer.allocate(byteCount: wholeBytes, alignment: 16)
+                scratchInputCap = wholeBytes
+            }
+            if let dst = scratchInputPtr {
+                pendingPcm.withUnsafeBytes { raw in
+                    if let src = raw.baseAddress {
+                        memcpy(dst, src, wholeBytes)
+                    }
+                }
+            }
             pendingPcm.removeFirst(wholeBytes)
             inputSliceStart = 0
             inputSliceEnd = wholeBytes
         } else {
-            scratchInputBuffer.removeAll(keepingCapacity: true)
             inputSliceStart = 0
             inputSliceEnd = 0
         }
@@ -832,12 +847,10 @@ private let aacInputDataProc: AudioConverterComplexInputDataProc = {
     ioData.pointee.mNumberBuffers = 1
     ioData.pointee.mBuffers.mNumberChannels = aacChannels
     ioData.pointee.mBuffers.mDataByteSize = UInt32(bytesToGive)
-    state.scratchInputBuffer.withUnsafeMutableBytes { rawBuf in
-        if let base = rawBuf.baseAddress {
-            ioData.pointee.mBuffers.mData = base.advanced(by: offset)
-        } else {
-            ioData.pointee.mBuffers.mData = nil
-        }
+    if let base = state.scratchInputPtr {
+        ioData.pointee.mBuffers.mData = base.advanced(by: offset)
+    } else {
+        ioData.pointee.mBuffers.mData = nil
     }
     return noErr
 }

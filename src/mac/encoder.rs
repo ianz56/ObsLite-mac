@@ -483,18 +483,30 @@ impl Encoder {
 
     pub fn finish(mut self) -> Option<PendingFile> {
         self.stop_threads();
-        self.inner.output.lock().unwrap().take_file()
+        self.inner
+            .output
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_file()
     }
 
     fn stop_threads(&mut self) {
         self.inner.stop.store(true, Ordering::Release);
         {
-            let mut vq = self.inner.video_queue.lock().unwrap();
+            let mut vq = self
+                .inner
+                .video_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             vq.closed = true;
             self.inner.video_cv.notify_all();
         }
         {
-            let mut aq = self.inner.audio_queue.lock().unwrap();
+            let mut aq = self
+                .inner
+                .audio_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             aq.closed = true;
             self.inner.audio_cv.notify_all();
         }
@@ -503,8 +515,28 @@ impl Encoder {
         while self.threads.iter().any(|t| !t.is_finished()) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
-        for t in self.threads.drain(..).filter(JoinHandle::is_finished) {
-            let _ = t.join();
+        let mut unfinished = 0usize;
+        for t in self.threads.drain(..) {
+            if t.is_finished() {
+                let _ = t.join();
+            } else {
+                // SAFETY: `VtSession` and `AacSession` (along with their raw `VtCallbackCtx` and
+                // `AacCallbackCtx` pointers) are moved into and owned exclusively by the
+                // `"video-encoder"` and `"audio-encoder"` threads. Therefore dropping an unfinished
+                // `JoinHandle` after timeout never frees a callback context while its native
+                // encoder session is still alive on that thread; the thread owns cleanup on exit.
+                unfinished += 1;
+            }
+        }
+        if unfinished > 0 {
+            self.inner
+                .output
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_error(format!(
+                    "{unfinished} encoder thread(s) did not finish within {}s shutdown timeout",
+                    STOP_WAIT.as_secs()
+                ));
         }
     }
 }
@@ -513,7 +545,13 @@ impl Drop for Encoder {
     fn drop(&mut self) {
         if !self.threads.is_empty() {
             self.stop_threads();
-            if let Some(file) = self.inner.output.lock().unwrap().take_file() {
+            if let Some(file) = self
+                .inner
+                .output
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take_file()
+            {
                 let _ = file.finish();
             }
         }
@@ -960,7 +998,7 @@ unsafe extern "C" fn vt_packet_cb(
         if !avcc_nullable.is_null() && avcc_len > 0 {
             // SAFETY: `avcc_nullable` points to `avcc_len` valid bytes for the callback duration.
             let avcc = unsafe { std::slice::from_raw_parts(avcc_nullable, avcc_len) }.to_vec();
-            *cb.avcc.lock().unwrap() = Some(avcc);
+            *cb.avcc.lock().unwrap_or_else(|e| e.into_inner()) = Some(avcc);
         }
 
         // SAFETY: `data` points to `len` valid bytes for the callback duration.
@@ -973,19 +1011,22 @@ unsafe extern "C" fn vt_packet_cb(
         };
 
         let out_size = cb.out_size;
-        cb.output.lock().unwrap().video(packet, || {
-            let avcc = cb
-                .avcc
-                .lock()
-                .unwrap()
-                .clone()
-                .ok_or_else(|| "missing H.264 avcC extradata".to_owned())?;
-            Ok(MediaFormat::Video {
-                width: out_size.0,
-                height: out_size.1,
-                avcc,
-            })
-        });
+        cb.output
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .video(packet, || {
+                let avcc = cb
+                    .avcc
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    .ok_or_else(|| "missing H.264 avcC extradata".to_owned())?;
+                Ok(MediaFormat::Video {
+                    width: out_size.0,
+                    height: out_size.1,
+                    avcc,
+                })
+            });
     }));
 }
 
@@ -1010,7 +1051,10 @@ unsafe extern "C" fn aac_packet_cb(
             duration: dur_100ns,
             key: true,
         };
-        cb.output.lock().unwrap().audio(vec![packet]);
+        cb.output
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .audio(vec![packet]);
     }));
 }
 
@@ -1296,8 +1340,14 @@ mod tests {
                 outputs.lock().unwrap().encoder_error()
             );
 
+            let inner_ref = enc.inner.clone();
             let saved = enc.finish().unwrap().finish().unwrap();
             assert_eq!(saved, path);
+            assert_eq!(
+                inner_ref.in_flight.load(Ordering::Acquire),
+                0,
+                "cycle {cycle}: expected in_flight to drain to 0 on shutdown"
+            );
 
             let bytes = std::fs::read(&path).unwrap();
             assert_eq!(&bytes[4..8], b"ftyp", "cycle {cycle}: missing ftyp");

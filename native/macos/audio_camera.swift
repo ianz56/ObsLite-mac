@@ -1347,9 +1347,11 @@ private final class ObsMacSCAudioCapture: NSObject, SCStreamDelegate, SCStreamOu
         }
 
         let abl = UnsafeMutableAudioBufferListPointer(ablPtr)
-        resampler?.process(abl: abl, frameCount: numSamples) { ptr, count in
-            if !self.isStopped() {
-                self.onSamples(self.ctx, ptr, count)
+        withExtendedLifetime(blockBuffer) {
+            resampler?.process(abl: abl, frameCount: numSamples) { ptr, count in
+                if !self.isStopped() {
+                    self.onSamples(self.ctx, ptr, count)
+                }
             }
         }
     }
