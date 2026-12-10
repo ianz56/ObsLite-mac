@@ -16,6 +16,7 @@ private final class ObsMacHotkeysManager {
     let ctx: UnsafeMutableRawPointer?
     let onEvent: ObsMacHotkeyEventCb
     let lock = NSLock()
+    let callbackGroup = DispatchGroup()
     var destroyed = false
     var eventHandler: EventHandlerRef?
     var hotKeys: [EventHotKeyRef] = []
@@ -59,11 +60,17 @@ private func obsMacHotkeyCarbonHandler(
         return OSStatus(eventNotHandledErr)
     }
     manager.lock.lock()
-    defer { manager.lock.unlock() }
     if manager.destroyed {
+        manager.lock.unlock()
         return OSStatus(eventNotHandledErr)
     }
-    manager.onEvent(manager.ctx, hotKeyID.id, down)
+    manager.callbackGroup.enter()
+    let ctx = manager.ctx
+    let cb = manager.onEvent
+    manager.lock.unlock()
+    defer { manager.callbackGroup.leave() }
+
+    cb(ctx, hotKeyID.id, down)
     return noErr
 }
 
@@ -161,11 +168,10 @@ public func obs_mac_hotkeys_destroy(_ handle: UnsafeMutableRawPointer?) {
         RemoveEventHandler(handler)
     }
     manager.lock.unlock()
+    manager.callbackGroup.wait()
 }
 
-private func resolveNSWindow(_ ptr: UnsafeMutableRawPointer?) -> NSWindow? {
-    guard let ptr else { return nil }
-    let obj = Unmanaged<AnyObject>.fromOpaque(ptr).takeUnretainedValue()
+private func resolveNSWindow(from obj: AnyObject) -> NSWindow? {
     if let window = obj as? NSWindow {
         return window
     }
@@ -181,17 +187,13 @@ public func obs_mac_window_exclude_from_capture(
     _ exclude: Bool
 ) {
     guard let nsViewOrWindow else { return }
+    let obj = Unmanaged<AnyObject>.fromOpaque(nsViewOrWindow).takeUnretainedValue()
     if Thread.isMainThread {
-        let window = resolveNSWindow(nsViewOrWindow)
-        DispatchQueue.main.async { [weak window] in
-            window?.sharingType = exclude ? .none : .readOnly
-        }
+        resolveNSWindow(from: obj)?.sharingType = exclude ? .none : .readOnly
     } else {
-        let addr = Int(bitPattern: nsViewOrWindow)
+        // Swift ARC retains `obj` in the closure capture until the main-queue block completes.
         DispatchQueue.main.async {
-            guard let ptr = UnsafeMutableRawPointer(bitPattern: addr),
-                  let window = resolveNSWindow(ptr) else { return }
-            window.sharingType = exclude ? .none : .readOnly
+            resolveNSWindow(from: obj)?.sharingType = exclude ? .none : .readOnly
         }
     }
 }
@@ -210,6 +212,7 @@ public func obs_mac_set_dock_visible(
 @_cdecl("obs_mac_activate_window")
 public func obs_mac_activate_window(_ nsViewOrWindow: UnsafeMutableRawPointer?) {
     guard let nsViewOrWindow else { return }
+    let obj = Unmanaged<AnyObject>.fromOpaque(nsViewOrWindow).takeUnretainedValue()
     let activate: (NSWindow) -> Void = { window in
         if window.isMiniaturized {
             window.deminiaturize(nil)
@@ -218,17 +221,15 @@ public func obs_mac_activate_window(_ nsViewOrWindow: UnsafeMutableRawPointer?) 
         NSApplication.shared.activate(ignoringOtherApps: true)
     }
     if Thread.isMainThread {
-        let window = resolveNSWindow(nsViewOrWindow)
-        DispatchQueue.main.async { [weak window] in
-            guard let window else { return }
+        if let window = resolveNSWindow(from: obj) {
             activate(window)
         }
     } else {
-        let addr = Int(bitPattern: nsViewOrWindow)
+        // Swift ARC retains `obj` in the closure capture until the main-queue block completes.
         DispatchQueue.main.async {
-            guard let ptr = UnsafeMutableRawPointer(bitPattern: addr),
-                  let window = resolveNSWindow(ptr) else { return }
-            activate(window)
+            if let window = resolveNSWindow(from: obj) {
+                activate(window)
+            }
         }
     }
 }
@@ -288,6 +289,10 @@ private final class ObsMacFlashController {
             panel.setContentSize(NSSize(width: width, height: height))
         }
 
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.0
+            panel.animator().alphaValue = 1.0
+        }
         panel.alphaValue = 1.0
         panel.orderFrontRegardless()
 
@@ -377,6 +382,20 @@ public func obs_mac_flash(_ text: UnsafePointer<CChar>?, _ on: Bool) {
 
 private var obsMacNotifyAuthRequested = false
 
+private final class ObsMacNotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
+    static let shared = ObsMacNotificationDelegate()
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        _ = center
+        _ = notification
+        completionHandler([.banner])
+    }
+}
+
 @_cdecl("obs_mac_notify")
 public func obs_mac_notify(_ text: UnsafePointer<CChar>?) {
     guard let text else { return }
@@ -385,6 +404,9 @@ public func obs_mac_notify(_ text: UnsafePointer<CChar>?) {
 
     DispatchQueue.main.async {
         let center = UNUserNotificationCenter.current()
+        if center.delegate == nil {
+            center.delegate = ObsMacNotificationDelegate.shared
+        }
         let post = {
             let content = UNMutableNotificationContent()
             content.title = "Obs Lite"

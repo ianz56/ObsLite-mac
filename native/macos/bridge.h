@@ -103,6 +103,18 @@ void* obs_mac_sc_audio_start(
 );
 void obs_mac_sc_audio_stop(void* handle);
 void obs_mac_sc_audio_destroy(void* handle);
+bool obs_mac_test_resample_run(
+    double sample_rate,
+    uint32_t channels,
+    uint32_t bits_per_channel,
+    bool is_float,
+    bool is_non_interleaved,
+    const uint8_t* raw_bytes,
+    size_t total_bytes,
+    size_t chunk_frames,
+    void* ctx,
+    ObsMacAudioSamplesCb on_samples
+);
 
 // Camera (AVCaptureSession)
 typedef void (*ObsMacCameraOpenedCb)(void* ctx);
@@ -142,6 +154,21 @@ void* obs_mac_vt_create(
     char** encoder_name_out,
     char** err_out
 );
+void* obs_mac_vt_create_with_mode(
+    uint32_t in_w,
+    uint32_t in_h,
+    uint32_t out_w,
+    uint32_t out_h,
+    uint32_t fps,
+    uint32_t bitrate,
+    int32_t mode,
+    void* ctx,
+    ObsMacVideoPacketCb on_packet,
+    int32_t* status_out,
+    char** encoder_name_out,
+    char** err_out
+);
+int32_t obs_mac_vt_backend_status(void* handle);
 bool obs_mac_vt_encode_bgra(
     void* handle,
     const uint8_t* bgra,
@@ -185,6 +212,13 @@ bool obs_mac_aac_encode_s16(
 );
 bool obs_mac_aac_flush(void* handle, char** err_out);
 void obs_mac_aac_destroy(void* handle);
+bool obs_mac_verify_mp4_avfoundation(
+    const char* path,
+    uint32_t* video_frames_out,
+    uint32_t* audio_buffers_out,
+    uint64_t* duration_ms_out,
+    char** err_out
+);
 
 // Carbon Hotkeys & OS Integration
 typedef void (*ObsMacHotkeyEventCb)(void* ctx, uint32_t hotkey_id, bool down);

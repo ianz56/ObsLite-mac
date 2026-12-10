@@ -483,18 +483,30 @@ impl Encoder {
 
     pub fn finish(mut self) -> Option<PendingFile> {
         self.stop_threads();
-        self.inner.output.lock().unwrap().take_file()
+        self.inner
+            .output
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_file()
     }
 
     fn stop_threads(&mut self) {
         self.inner.stop.store(true, Ordering::Release);
         {
-            let mut vq = self.inner.video_queue.lock().unwrap();
+            let mut vq = self
+                .inner
+                .video_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             vq.closed = true;
             self.inner.video_cv.notify_all();
         }
         {
-            let mut aq = self.inner.audio_queue.lock().unwrap();
+            let mut aq = self
+                .inner
+                .audio_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             aq.closed = true;
             self.inner.audio_cv.notify_all();
         }
@@ -503,8 +515,28 @@ impl Encoder {
         while self.threads.iter().any(|t| !t.is_finished()) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
-        for t in self.threads.drain(..).filter(JoinHandle::is_finished) {
-            let _ = t.join();
+        let mut unfinished = 0usize;
+        for t in self.threads.drain(..) {
+            if t.is_finished() {
+                let _ = t.join();
+            } else {
+                // SAFETY: `VtSession` and `AacSession` (along with their raw `VtCallbackCtx` and
+                // `AacCallbackCtx` pointers) are moved into and owned exclusively by the
+                // `"video-encoder"` and `"audio-encoder"` threads. Therefore dropping an unfinished
+                // `JoinHandle` after timeout never frees a callback context while its native
+                // encoder session is still alive on that thread; the thread owns cleanup on exit.
+                unfinished += 1;
+            }
+        }
+        if unfinished > 0 {
+            self.inner
+                .output
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_error(format!(
+                    "{unfinished} encoder thread(s) did not finish within {}s shutdown timeout",
+                    STOP_WAIT.as_secs()
+                ));
         }
     }
 }
@@ -513,7 +545,13 @@ impl Drop for Encoder {
     fn drop(&mut self) {
         if !self.threads.is_empty() {
             self.stop_threads();
-            if let Some(file) = self.inner.output.lock().unwrap().take_file() {
+            if let Some(file) = self
+                .inner
+                .output
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take_file()
+            {
                 let _ = file.finish();
             }
         }
@@ -960,7 +998,7 @@ unsafe extern "C" fn vt_packet_cb(
         if !avcc_nullable.is_null() && avcc_len > 0 {
             // SAFETY: `avcc_nullable` points to `avcc_len` valid bytes for the callback duration.
             let avcc = unsafe { std::slice::from_raw_parts(avcc_nullable, avcc_len) }.to_vec();
-            *cb.avcc.lock().unwrap() = Some(avcc);
+            *cb.avcc.lock().unwrap_or_else(|e| e.into_inner()) = Some(avcc);
         }
 
         // SAFETY: `data` points to `len` valid bytes for the callback duration.
@@ -973,19 +1011,22 @@ unsafe extern "C" fn vt_packet_cb(
         };
 
         let out_size = cb.out_size;
-        cb.output.lock().unwrap().video(packet, || {
-            let avcc = cb
-                .avcc
-                .lock()
-                .unwrap()
-                .clone()
-                .ok_or_else(|| "missing H.264 avcC extradata".to_owned())?;
-            Ok(MediaFormat::Video {
-                width: out_size.0,
-                height: out_size.1,
-                avcc,
-            })
-        });
+        cb.output
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .video(packet, || {
+                let avcc = cb
+                    .avcc
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    .ok_or_else(|| "missing H.264 avcC extradata".to_owned())?;
+                Ok(MediaFormat::Video {
+                    width: out_size.0,
+                    height: out_size.1,
+                    avcc,
+                })
+            });
     }));
 }
 
@@ -1010,7 +1051,10 @@ unsafe extern "C" fn aac_packet_cb(
             duration: dur_100ns,
             key: true,
         };
-        cb.output.lock().unwrap().audio(vec![packet]);
+        cb.output
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .audio(vec![packet]);
     }));
 }
 
@@ -1054,6 +1098,9 @@ unsafe fn take_c_bytes(ptr: *mut u8, len: usize) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::ffi::{
+        obs_mac_verify_mp4_avfoundation, obs_mac_vt_backend_status, obs_mac_vt_create_with_mode,
+    };
     use super::*;
     use std::path::PathBuf;
 
@@ -1129,7 +1176,8 @@ mod tests {
         assert!(started.load(Ordering::Acquire));
         assert!(
             enc.name() == "VideoToolbox H.264 (Hardware)"
-                || enc.name() == "VideoToolbox H.264 (Software)",
+                || enc.name() == "VideoToolbox H.264 (Software)"
+                || enc.name() == "VideoToolbox H.264 (Unknown)",
             "unexpected encoder name: {}",
             enc.name()
         );
@@ -1296,8 +1344,14 @@ mod tests {
                 outputs.lock().unwrap().encoder_error()
             );
 
+            let inner_ref = enc.inner.clone();
             let saved = enc.finish().unwrap().finish().unwrap();
             assert_eq!(saved, path);
+            assert_eq!(
+                inner_ref.in_flight.load(Ordering::Acquire),
+                0,
+                "cycle {cycle}: expected in_flight to drain to 0 on shutdown"
+            );
 
             let bytes = std::fs::read(&path).unwrap();
             assert_eq!(&bytes[4..8], b"ftyp", "cycle {cycle}: missing ftyp");
@@ -1667,5 +1721,470 @@ mod tests {
         );
         drop(canvas);
         let _ = enc.finish();
+    }
+
+    #[test]
+    fn videotoolbox_runtime_capability_fallback_and_instrumentation() {
+        unsafe extern "C" fn capture_pkt(
+            ctx: *mut c_void,
+            data: *const u8,
+            len: usize,
+            _pts: i64,
+            _dur: i64,
+            is_key: bool,
+            avcc_ptr: *const u8,
+            avcc_len: usize,
+        ) {
+            if ctx.is_null() || data.is_null() || len == 0 {
+                return;
+            }
+            let stats = unsafe { &*(ctx as *const (AtomicUsize, AtomicBool)) };
+            stats.0.fetch_add(1, Ordering::Relaxed);
+            if is_key && !avcc_ptr.is_null() && avcc_len > 0 {
+                stats.1.store(true, Ordering::Release);
+            }
+        }
+
+        let probe = |mode: i32,
+                     encode_test_frame: bool|
+         -> (
+            i32,
+            Option<i32>,
+            Option<String>,
+            usize,
+            bool,
+            Option<String>,
+        ) {
+            let stats = Box::into_raw(Box::new((AtomicUsize::new(0), AtomicBool::new(false))));
+            let mut status_out: i32 = 0;
+            let mut name_ptr: *mut c_char = std::ptr::null_mut();
+            let mut err_ptr: *mut c_char = std::ptr::null_mut();
+            let handle = unsafe {
+                obs_mac_vt_create_with_mode(
+                    320,
+                    240,
+                    320,
+                    240,
+                    30,
+                    1_000_000,
+                    mode,
+                    stats.cast(),
+                    capture_pkt,
+                    &mut status_out,
+                    &mut name_ptr,
+                    &mut err_ptr,
+                )
+            };
+            let name = unsafe { take_c_string(name_ptr) };
+            let err = unsafe { take_c_string(err_ptr) };
+            let backend = (!handle.is_null()).then(|| unsafe { obs_mac_vt_backend_status(handle) });
+            if !handle.is_null() && encode_test_frame {
+                let frame = [90u8, 140, 210, 255].repeat(320 * 240);
+                let mut enc_err: *mut c_char = std::ptr::null_mut();
+                let ok = unsafe {
+                    obs_mac_vt_encode_bgra(
+                        handle,
+                        frame.as_ptr(),
+                        320 * 4,
+                        0,
+                        10_000_000 / 30,
+                        true,
+                        &mut enc_err,
+                    )
+                };
+                let _ = unsafe { take_c_string(enc_err) };
+                assert!(ok, "encode failed for mode {mode}");
+                let mut flush_err: *mut c_char = std::ptr::null_mut();
+                let flushed = unsafe { obs_mac_vt_flush(handle, &mut flush_err) };
+                let _ = unsafe { take_c_string(flush_err) };
+                assert!(flushed, "flush failed for mode {mode}");
+            }
+            if !handle.is_null() {
+                unsafe { obs_mac_vt_destroy(handle) };
+            }
+            let stats_box = unsafe { Box::from_raw(stats) };
+            (
+                status_out,
+                backend,
+                name,
+                stats_box.0.load(Ordering::Relaxed),
+                stats_box.1.load(Ordering::Acquire),
+                err,
+            )
+        };
+
+        // mode 0 = Auto: must report accurate capability (1=HW, 2=SW, 3=Unknown, or 4=SW fallback)
+        let (st0, be0, name0, pkts0, avcc0, err0) = probe(0, true);
+        assert!(
+            matches!(st0, 1..=4),
+            "unexpected Auto init status {st0}, err={err0:?}"
+        );
+        assert!(
+            pkts0 >= 1 && avcc0,
+            "Auto mode failed to emit keyframe+avcC"
+        );
+        assert!(name0.is_some());
+        assert!(matches!(be0, Some(0..=2)));
+
+        // mode 2 = ForceSoftwareOnly: must report SoftwareActive (2) and backend=2
+        let (st2, be2, name2, pkts2, avcc2, err2) = probe(2, true);
+        assert_eq!(st2, 2, "expected SoftwareActive (2), err={err2:?}");
+        assert_eq!(be2, Some(2));
+        assert_eq!(name2.as_deref(), Some("VideoToolbox H.264 (Software)"));
+        assert!(pkts2 >= 1 && avcc2);
+
+        // mode 3 = SimulateHwInitFail: must fall back to software (status=4, backend=2)
+        let (st3, be3, name3, pkts3, avcc3, err3) = probe(3, true);
+        assert_eq!(
+            st3, 4,
+            "expected HardwareInitFailedSoftwareFallbackActive (4), err={err3:?}"
+        );
+        assert_eq!(be3, Some(2));
+        assert_eq!(name3.as_deref(), Some("VideoToolbox H.264 (Software)"));
+        assert!(pkts3 >= 1 && avcc3);
+
+        // mode 4 = SimulateBothInitFail: must fail honestly with SoftwareFallbackFailed (6)
+        let (st4, be4, name4, pkts4, avcc4, err4) = probe(4, false);
+        assert_eq!(st4, 6);
+        assert_eq!(be4, None);
+        assert_eq!(name4, None);
+        assert_eq!(pkts4, 0);
+        assert!(!avcc4);
+        assert!(err4.is_some());
+    }
+
+    fn verify_mp4_with_avfoundation(path: &std::path::Path) -> (u32, u32, u64) {
+        let c_path = std::ffi::CString::new(path.to_str().expect("utf-8 temp path")).unwrap();
+        let mut vframes = 0u32;
+        let mut abufs = 0u32;
+        let mut dur_ms = 0u64;
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let ok = unsafe {
+            obs_mac_verify_mp4_avfoundation(
+                c_path.as_ptr(),
+                &mut vframes,
+                &mut abufs,
+                &mut dur_ms,
+                &mut err_ptr,
+            )
+        };
+        let err = unsafe { take_c_string(err_ptr) };
+        assert!(
+            ok,
+            "AVFoundation failed to decode {}: {err:?}",
+            path.display()
+        );
+        (vframes, abufs, dur_ms)
+    }
+
+    #[test]
+    fn real_vt_aac_mp4_crash_recovery_and_avfoundation_decode() {
+        use crate::media::Muxer;
+        use std::fs::OpenOptions;
+        use std::io::Write;
+
+        struct RealCaptureState {
+            avcc: Mutex<Option<Vec<u8>>>,
+            video_pkts: Mutex<Vec<Packet>>,
+            audio_pkts: Mutex<Vec<Packet>>,
+        }
+
+        unsafe extern "C" fn on_vt_pkt(
+            ctx: *mut c_void,
+            data: *const u8,
+            len: usize,
+            pts: i64,
+            dur: i64,
+            is_key: bool,
+            avcc_ptr: *const u8,
+            avcc_len: usize,
+        ) {
+            if ctx.is_null() || data.is_null() || len == 0 {
+                return;
+            }
+            let st = unsafe { &*(ctx as *const RealCaptureState) };
+            if !avcc_ptr.is_null() && avcc_len > 0 {
+                let avcc = unsafe { std::slice::from_raw_parts(avcc_ptr, avcc_len) }.to_vec();
+                *st.avcc.lock().unwrap() = Some(avcc);
+            }
+            let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+            st.video_pkts.lock().unwrap().push(Packet {
+                data: Arc::from(bytes),
+                time: pts,
+                duration: dur,
+                key: is_key,
+            });
+        }
+
+        unsafe extern "C" fn on_aac_pkt(
+            ctx: *mut c_void,
+            data: *const u8,
+            len: usize,
+            pts: i64,
+            dur: i64,
+        ) {
+            if ctx.is_null() || data.is_null() || len == 0 {
+                return;
+            }
+            let st = unsafe { &*(ctx as *const RealCaptureState) };
+            let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+            st.audio_pkts.lock().unwrap().push(Packet {
+                data: Arc::from(bytes),
+                time: pts,
+                duration: dur,
+                key: true,
+            });
+        }
+
+        let st = Box::into_raw(Box::new(RealCaptureState {
+            avcc: Mutex::new(None),
+            video_pkts: Mutex::new(Vec::new()),
+            audio_pkts: Mutex::new(Vec::new()),
+        }));
+
+        let mut vt_name: *mut c_char = std::ptr::null_mut();
+        let mut vt_err: *mut c_char = std::ptr::null_mut();
+        let vt = unsafe {
+            obs_mac_vt_create(
+                320,
+                240,
+                320,
+                240,
+                30,
+                1_200_000,
+                st.cast(),
+                on_vt_pkt,
+                &mut vt_name,
+                &mut vt_err,
+            )
+        };
+        let _ = unsafe { take_c_string(vt_name) };
+        let vt_err_s = unsafe { take_c_string(vt_err) };
+        assert!(!vt.is_null(), "vt create failed: {vt_err_s:?}");
+
+        let mut cookie_ptr: *mut u8 = std::ptr::null_mut();
+        let mut cookie_len = 0usize;
+        let mut aac_err: *mut c_char = std::ptr::null_mut();
+        let aac = unsafe {
+            obs_mac_aac_create(
+                AAC_BITRATE,
+                st.cast(),
+                on_aac_pkt,
+                &mut cookie_ptr,
+                &mut cookie_len,
+                &mut aac_err,
+            )
+        };
+        let asc =
+            unsafe { take_c_bytes(cookie_ptr, cookie_len) }.unwrap_or_else(|| vec![0x11, 0x90]);
+        let aac_err_s = unsafe { take_c_string(aac_err) };
+        assert!(!aac.is_null(), "aac create failed: {aac_err_s:?}");
+
+        // Encode 75 video frames (2.5 s at 30 fps) and matching 2.5 s of 440 Hz stereo audio.
+        let mut frame = vec![0u8; 320 * 240 * 4];
+        let frame_dur = TICKS_PER_SECOND / 30;
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        for i in 0..75i64 {
+            for (idx, px) in frame.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                px[0] = ((idx + i as usize * 13) & 0xFF) as u8;
+                px[1] = ((i as usize * 29) & 0xFF) as u8;
+                px[2] = ((idx / 320 * 5) & 0xFF) as u8;
+                px[3] = 255;
+            }
+            let ok = unsafe {
+                obs_mac_vt_encode_bgra(
+                    vt,
+                    frame.as_ptr(),
+                    320 * 4,
+                    i * frame_dur,
+                    frame_dur,
+                    i % 30 == 0,
+                    &mut err_ptr,
+                )
+            };
+            let _ = unsafe { take_c_string(err_ptr) };
+            assert!(ok, "vt encode frame {i} failed");
+        }
+        assert!(unsafe { obs_mac_vt_flush(vt, &mut err_ptr) });
+        let _ = unsafe { take_c_string(err_ptr) };
+
+        let mut pcm = Vec::with_capacity(48_000 * 5 / 2 * 4);
+        for n in 0..(48_000 * 5 / 2) {
+            let s = ((n as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 9000.0) as i16;
+            pcm.extend_from_slice(&s.to_le_bytes());
+            pcm.extend_from_slice(&s.to_le_bytes());
+        }
+        assert!(unsafe { obs_mac_aac_encode_s16(aac, pcm.as_ptr(), pcm.len(), &mut err_ptr) });
+        let _ = unsafe { take_c_string(err_ptr) };
+        assert!(unsafe { obs_mac_aac_flush(aac, &mut err_ptr) });
+        let _ = unsafe { take_c_string(err_ptr) };
+
+        unsafe {
+            obs_mac_vt_destroy(vt);
+            obs_mac_aac_destroy(aac);
+        }
+        let st = unsafe { Box::from_raw(st) };
+        let avcc = st.avcc.into_inner().unwrap().expect("missing real avcC");
+        let v_pkts = st.video_pkts.into_inner().unwrap();
+        let a_pkts = st.audio_pkts.into_inner().unwrap();
+        assert_eq!(v_pkts.len(), 75);
+        assert!(a_pkts.len() >= 100);
+
+        // Write real H.264 + AAC packets into fragmented Mp4, then drop without calling finish().
+        let frag_path = temp_mp4("real-frag-src");
+        let _frag_guard = BenchCleanup(frag_path.clone());
+        {
+            let muxer = Mp4::create(
+                &frag_path,
+                &MediaFormat::Video {
+                    width: 320,
+                    height: 240,
+                    avcc,
+                },
+                Some(&MediaFormat::Audio {
+                    sample_rate: SAMPLE_RATE,
+                    channels: CHANNELS as u16,
+                    asc,
+                }),
+                0,
+            )
+            .unwrap();
+
+            let mut ai = 0usize;
+            for vp in &v_pkts {
+                while ai < a_pkts.len() && a_pkts[ai].time <= vp.time {
+                    muxer.write(false, &a_pkts[ai]).unwrap();
+                    ai += 1;
+                }
+                muxer.write(true, vp).unwrap();
+            }
+            while ai < a_pkts.len() {
+                muxer.write(false, &a_pkts[ai]).unwrap();
+                ai += 1;
+            }
+            drop(muxer); // Intentionally stays fragmented on disk (simulates abrupt exit after fragment flushes).
+        }
+
+        let frag_bytes = std::fs::read(&frag_path).unwrap();
+        let mut moofs: Vec<(usize, usize)> = Vec::new();
+        let mut at = 0usize;
+        while at + 8 <= frag_bytes.len() {
+            let sz = u32::from_be_bytes(frag_bytes[at..at + 4].try_into().unwrap()) as usize;
+            let kind: [u8; 4] = frag_bytes[at + 4..at + 8].try_into().unwrap();
+            if &kind == b"moof" {
+                moofs.push((at, sz));
+            }
+            at += sz;
+        }
+        assert!(
+            moofs.len() >= 4,
+            "expected >= 4 fragments, got {}",
+            moofs.len()
+        );
+
+        // 1. Clean defragment + AVFoundation real decode
+        let clean_path = temp_mp4("real-clean");
+        let _clean_guard = BenchCleanup(clean_path.clone());
+        std::fs::copy(&frag_path, &clean_path).unwrap();
+        crate::mp4::defragment(&clean_path).unwrap();
+        assert!(!crate::mp4::repair(&clean_path).unwrap());
+        let (vf, ab, dur_ms) = verify_mp4_with_avfoundation(&clean_path);
+        assert!(vf >= 70, "expected >= 70 decoded H.264 frames, got {vf}");
+        assert!(ab > 0, "expected decoded AAC buffers > 0, got {ab}");
+        assert!(dur_ms >= 2200, "expected duration >= 2200ms, got {dur_ms}");
+
+        // 2. Truncate mid-way inside final moof -> repair + AVFoundation decode
+        let trunc_moof_path = temp_mp4("real-trunc-moof");
+        let _moof_guard = BenchCleanup(trunc_moof_path.clone());
+        let (last_moof_at, last_moof_sz) = *moofs.last().unwrap();
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&trunc_moof_path)
+                .unwrap();
+            f.write_all(&frag_bytes[..last_moof_at + (last_moof_sz / 2)])
+                .unwrap();
+        }
+        assert!(crate::mp4::defragment(&trunc_moof_path).is_err());
+        assert!(crate::mp4::repair(&trunc_moof_path).unwrap());
+        assert!(!crate::mp4::repair(&trunc_moof_path).unwrap());
+        let (vf_m, ab_m, _) = verify_mp4_with_avfoundation(&trunc_moof_path);
+        assert!(vf_m >= 45, "mid-moof repair decoded only {vf_m} frames");
+        assert!(ab_m > 0, "mid-moof repair decoded 0 audio buffers");
+
+        // 3. Truncate mid-way inside final mdat -> repair + AVFoundation decode
+        let trunc_mdat_path = temp_mp4("real-trunc-mdat");
+        let _mdat_guard = BenchCleanup(trunc_mdat_path.clone());
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&trunc_mdat_path)
+                .unwrap();
+            f.write_all(&frag_bytes[..last_moof_at + last_moof_sz + 16])
+                .unwrap();
+        }
+        assert!(crate::mp4::defragment(&trunc_mdat_path).is_err());
+        assert!(crate::mp4::repair(&trunc_mdat_path).unwrap());
+        assert!(!crate::mp4::repair(&trunc_mdat_path).unwrap());
+        let (vf_d, ab_d, _) = verify_mp4_with_avfoundation(&trunc_mdat_path);
+        assert!(vf_d >= 45, "mid-mdat repair decoded only {vf_d} frames");
+        assert!(ab_d > 0, "mid-mdat repair decoded 0 audio buffers");
+    }
+
+    #[test]
+    fn aac_encoder_flushes_odd_trailing_pcm_cleanly() {
+        unsafe extern "C" fn count_aac(
+            ctx: *mut c_void,
+            data: *const u8,
+            len: usize,
+            _pts: i64,
+            _dur: i64,
+        ) {
+            if !ctx.is_null() && !data.is_null() && len > 0 {
+                let c = unsafe { &*(ctx as *const AtomicUsize) };
+                c.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let emitted = Box::into_raw(Box::new(AtomicUsize::new(0)));
+        let mut cookie_ptr: *mut u8 = std::ptr::null_mut();
+        let mut cookie_len = 0usize;
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let aac = unsafe {
+            obs_mac_aac_create(
+                AAC_BITRATE,
+                emitted.cast(),
+                count_aac,
+                &mut cookie_ptr,
+                &mut cookie_len,
+                &mut err_ptr,
+            )
+        };
+        let _ = unsafe { take_c_bytes(cookie_ptr, cookie_len) };
+        let err_s = unsafe { take_c_string(err_ptr) };
+        assert!(!aac.is_null(), "aac create failed: {err_s:?}");
+
+        // Feed 1500 frames (odd relative to 1024-sample AAC frame size) + 2 stray unaligned bytes.
+        let mut pcm = vec![0u8; 1500 * 4 + 2];
+        for n in 0..1500usize {
+            let s = ((n as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 6000.0) as i16;
+            pcm[n * 4..n * 4 + 2].copy_from_slice(&s.to_le_bytes());
+            pcm[n * 4 + 2..n * 4 + 4].copy_from_slice(&s.to_le_bytes());
+        }
+        assert!(unsafe { obs_mac_aac_encode_s16(aac, pcm.as_ptr(), pcm.len(), &mut err_ptr) });
+        let _ = unsafe { take_c_string(err_ptr) };
+        assert!(unsafe { obs_mac_aac_flush(aac, &mut err_ptr) });
+        let _ = unsafe { take_c_string(err_ptr) };
+
+        unsafe { obs_mac_aac_destroy(aac) };
+        let count = unsafe { Box::from_raw(emitted) }.load(Ordering::Relaxed);
+        assert!(
+            count >= 2,
+            "expected >= 2 AAC packets after flush, got {count}"
+        );
     }
 }

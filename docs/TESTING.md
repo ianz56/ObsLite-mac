@@ -1317,9 +1317,16 @@ from 0.9.8 to 0.9.9 (only possible once 0.9.9 is published).
 
 ## macOS (`ObsLite-mac`, `feature/macos-port`)
 
+> **macOS-Only CI/CD Policy:** `ObsLite-mac` is an unofficial macOS-focused fork of `25Dark25/ObsLite`
+> supporting Intel (`x86_64`) and Apple Silicon (`arm64`) as a Universal `.app`/`.dmg` targeting
+> macOS 13.0+. Windows/Linux source code and shared upstream modules are preserved for upstream
+> synchronization (`upstream-sync/YYYY-MM-DD` branches from read-only `25Dark25/ObsLite`), while
+> inherited Windows/Linux CI/CD workflows are retired in `.github/workflows-upstream/` and this fork
+> does not build or release Windows/Linux applications.
+
 ### Automated macOS Tests
 
-Run by CI on every push to `feature/macos-port`/`main` and every pull request via `.github/workflows/macos.yml` (`macos-15-intel` for `x86_64-apple-darwin` and `macos-15` for `aarch64-apple-darwin`, Rust `1.95` and `stable`):
+Run by `.github/workflows/macos.yml` on pushes to `feature/macos-port`/`main`, pull requests targeting `feature/macos-port`/`main`, and `workflow_dispatch` (`macos-15-intel` for `x86_64-apple-darwin` and `macos-15` for `aarch64-apple-darwin`, Rust `1.95` and `stable`, plus macOS-scoped `cargo-deny` and `zizmor` security linting):
 
 ```sh
 cargo test --locked
@@ -1387,4 +1394,22 @@ Host: `11th Gen Intel(R) Core(TM) i5-11320H @ 3.20GHz`, macOS `26.7.3`, `3200×2
 ### Not Yet Tested on Physical macOS Hardware
 
 - **Physical Apple Silicon (`aarch64-apple-darwin`) runtime execution:** `aarch64-apple-darwin` compilation and universal binary/`lipo`/`otool` packaging are verified locally via cross-compilation and on GitHub Actions `macos-15` runners, but runtime capture/encoding/audio on physical Apple Silicon hardware has **not** yet been run.
-- **Interactive GUI & hardware peripherals:** Interactive GUI click-through (`tray-icon` NSStatusBar menu clicks, non-activating `NSPanel` flash HUD, `UNUserNotificationCenter` inside a bundled/signed `.app`), live physical webcam hardware, live physical microphone/application audio playback verification, and live Carbon global hotkey presses in desktop sessions have **not** yet been verified interactively on physical hardware.
+- **Interactive GUI & hardware peripherals:** Interactive GUI click-through (`tray-icon` NSStatusBar menu clicks, non-activating `NSPanel` flash HUD, `UNUserNotificationCenter` inside a bundled/signed `.app`), live physical webcam hardware, live physical microphone/application audio playback verification, external GUI player checks (QuickTime Player, VLC, video editors), and live Carbon global hotkey presses in desktop sessions have **not** yet been verified interactively on physical hardware.
+
+---
+
+### Gate 3 Adversarial Hardening (`feature/gate3-hardening`, 2026-12-10)
+
+See [docs/GATE3-REPORT.md](GATE3-REPORT.md) for the complete Gate 3 audit findings, fixes, test matrix, and physical-hardware checklist. Summary of Gate 3 additions verified on `11th Gen Intel(R) Core(TM) i5-11320H @ 3.20GHz` (macOS `26.7.3`):
+
+- **Automated Tests Added & Executed**: `197 passed; 0 failed; 2 ignored` (`cargo test --locked`) + `3 passed; 0 failed` (`tests/macos_cli.rs`) + `0 warnings` (`cargo clippy --locked --all-targets -- -D warnings`):
+  - `mac::hotkeys::tests::repeated_create_bind_and_cross_thread_drop_is_safe`
+  - `mac::encoder::tests::videotoolbox_runtime_capability_fallback_and_instrumentation` (`Auto`, `ForceSoftwareOnly`, `SimulateHwInitFail`, `SimulateBothInitFail`)
+  - `mac::encoder::tests::real_vt_aac_mp4_crash_recovery_and_avfoundation_decode` (real VideoToolbox H.264 + AudioToolbox AAC encoded into fragmented `Mp4`, verified after clean `defragment`, mid-`moof` truncation + `mp4::repair`, and mid-`mdat` truncation + `mp4::repair` via `AVURLAsset` + `AVAssetReader`)
+  - `mac::encoder::tests::aac_encoder_flushes_odd_trailing_pcm_cleanly`
+  - `mac::mp4_muxer::tests::esds_encodes_long_asc_with_multibyte_iso14496_lengths`
+  - `mac::mp4_muxer::tests::mp4_defragment_handles_offsets_past_4gib_with_co64`
+  - `mac::audio::tests::stereo_resampler_44100_to_48000_preserves_continuity_across_buffers`
+  - `mac::audio::tests::stereo_resampler_48k_passthrough_and_other_rates_and_pcm_formats` (`48 kHz` passthrough, `96->48 kHz`, `16->48 kHz`, mono/planar, S16/S24/S32/F32)
+- **Live Intel `--selftest 4 /tmp/gate3-selftest.mp4 720`**: `VideoToolbox H.264 (Hardware)`, `(3200, 2132) -> (1080, 720)`, `captured frames: 11`, `encoded: 190`, `lagged: 21`, `1.5 MB` MP4.
+- **Universal Packaging Validation (`packaging/macos/package.sh`)**: Verified `x86_64` + `arm64` slices (`LC_BUILD_VERSION minos 13.0`), system-only framework/dylib linkage (`otool -arch all -L`), `Info.plist` (`plutil -lint: OK`), and `hdiutil verify` (`VALID`).

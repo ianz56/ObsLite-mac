@@ -1,3 +1,4 @@
+import AVFoundation
 import AudioToolbox
 import CoreMedia
 import CoreVideo
@@ -37,6 +38,21 @@ private struct OSStatusError: Error {
 
 // MARK: - VideoToolbox H.264
 
+private enum VTEncoderBackend: Int32 {
+    case unknown = 0
+    case hardware = 1
+    case software = 2
+}
+
+private enum VTEncoderInitStatus: Int32 {
+    case hardwareActive = 1
+    case softwareActive = 2
+    case unknownCapabilityActive = 3
+    case hardwareInitFailedSoftwareFallbackActive = 4
+    case hardwareUnavailable = 5
+    case softwareFallbackFailed = 6
+}
+
 private final class VTEncoderState {
     let inW: UInt32
     let inH: UInt32
@@ -48,7 +64,7 @@ private final class VTEncoderState {
     let onPacket: ObsMacVideoPacketCb
 
     var session: VTCompressionSession?
-    var isHardware: Bool = false
+    var backend: VTEncoderBackend = .unknown
     var inPool: CVPixelBufferPool?
     var outPool: CVPixelBufferPool?
     var transferSession: VTPixelTransferSession?
@@ -80,7 +96,7 @@ private final class VTEncoderState {
         self.onPacket = onPacket
     }
 
-    func createSession(requireHardware: Bool) -> Result<(VTCompressionSession, Bool), OSStatusError> {
+    func createSession(requireHardware: Bool) -> Result<(VTCompressionSession, VTEncoderBackend), OSStatusError> {
         let spec: [CFString: Any]
         if requireHardware {
             spec = [
@@ -173,14 +189,17 @@ private final class VTEncoderState {
             allocator: kCFAllocatorDefault,
             valueOut: &usingHWRef
         )
-        let actualHW: Bool
+        let actualBackend: VTEncoderBackend
         if hwStatus == noErr, let cfVal = usingHWRef, CFGetTypeID(cfVal) == CFBooleanGetTypeID() {
-            actualHW = CFBooleanGetValue((cfVal as! CFBoolean))
+            actualBackend = CFBooleanGetValue((cfVal as! CFBoolean)) ? .hardware : .software
+        } else if !requireHardware {
+            actualBackend = .software
         } else {
-            actualHW = requireHardware
+            // Do not infer hardware acceleration solely from session creation succeeding.
+            actualBackend = .unknown
         }
 
-        return .success((session, actualHW))
+        return .success((session, actualBackend))
     }
 
     func createPixelBufferPool(width: UInt32, height: UInt32) -> CVPixelBufferPool? {
@@ -217,9 +236,9 @@ private final class VTEncoderState {
         lock.unlock()
 
         switch createSession(requireHardware: false) {
-        case .success(let (swSession, actualHW)):
+        case .success(let (swSession, actualBackend)):
             session = swSession
-            isHardware = actualHW
+            backend = actualBackend
             return true
         case .failure:
             return false
@@ -374,8 +393,42 @@ public func obs_mac_vt_create(
     _ encoderNameOut: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,
     _ errOut: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
 ) -> UnsafeMutableRawPointer? {
+    obs_mac_vt_create_with_mode(
+        inW,
+        inH,
+        outW,
+        outH,
+        fps,
+        bitrate,
+        0,
+        ctx,
+        onPacket,
+        nil,
+        encoderNameOut,
+        errOut
+    )
+}
+
+@_cdecl("obs_mac_vt_create_with_mode")
+public func obs_mac_vt_create_with_mode(
+    _ inW: UInt32,
+    _ inH: UInt32,
+    _ outW: UInt32,
+    _ outH: UInt32,
+    _ fps: UInt32,
+    _ bitrate: UInt32,
+    _ mode: Int32, /* 0=Auto, 1=ForceHardwareOnly, 2=ForceSoftwareOnly, 3=SimulateHwInitFail, 4=SimulateBothInitFail */
+    _ ctx: UnsafeMutableRawPointer?,
+    _ onPacket: ObsMacVideoPacketCb?,
+    _ statusOut: UnsafeMutablePointer<Int32>?,
+    _ encoderNameOut: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,
+    _ errOut: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> UnsafeMutableRawPointer? {
     if let encoderNameOut {
         encoderNameOut.pointee = nil
+    }
+    if let statusOut {
+        statusOut.pointee = 0
     }
     guard let onPacket else {
         obsMacSetError(errOut, "VideoToolbox output callback is null")
@@ -397,19 +450,68 @@ public func obs_mac_vt_create(
         onPacket: onPacket
     )
 
-    let sessionResult: Result<(VTCompressionSession, Bool), OSStatusError>
-    switch state.createSession(requireHardware: true) {
-    case .success(let pair):
-        sessionResult = .success(pair)
-    case .failure:
+    let sessionResult: Result<(VTCompressionSession, VTEncoderBackend), OSStatusError>
+    var initStatus: VTEncoderInitStatus
+
+    switch mode {
+    case 1: // ForceHardwareOnly
+        switch state.createSession(requireHardware: true) {
+        case .success(let pair):
+            sessionResult = .success(pair)
+            initStatus = pair.1 == .hardware ? .hardwareActive : (pair.1 == .software ? .softwareActive : .unknownCapabilityActive)
+        case .failure(let err):
+            statusOut?.pointee = VTEncoderInitStatus.hardwareUnavailable.rawValue
+            obsMacSetError(errOut, "Hardware VideoToolbox encoder unavailable (OSStatus \(err.status))")
+            return nil
+        }
+    case 2: // ForceSoftwareOnly
         sessionResult = state.createSession(requireHardware: false)
+        initStatus = .softwareActive
+    case 3: // SimulateHwInitFail -> exercise software fallback path
+        switch state.createSession(requireHardware: false) {
+        case .success(let pair):
+            sessionResult = .success(pair)
+            initStatus = .hardwareInitFailedSoftwareFallbackActive
+        case .failure(let err):
+            statusOut?.pointee = VTEncoderInitStatus.softwareFallbackFailed.rawValue
+            obsMacSetError(errOut, "Software VideoToolbox fallback failed after simulated HW failure (OSStatus \(err.status))")
+            return nil
+        }
+    case 4: // SimulateBothInitFail
+        statusOut?.pointee = VTEncoderInitStatus.softwareFallbackFailed.rawValue
+        obsMacSetError(errOut, "Simulated hardware and software VideoToolbox initialization failure")
+        return nil
+    default: // Auto (HW preferred -> SW fallback)
+        switch state.createSession(requireHardware: true) {
+        case .success(let pair):
+            sessionResult = .success(pair)
+            switch pair.1 {
+            case .hardware:
+                initStatus = .hardwareActive
+            case .software:
+                initStatus = .softwareActive
+            case .unknown:
+                initStatus = .unknownCapabilityActive
+            }
+        case .failure:
+            switch state.createSession(requireHardware: false) {
+            case .success(let pair):
+                sessionResult = .success(pair)
+                initStatus = .hardwareInitFailedSoftwareFallbackActive
+            case .failure(let err):
+                statusOut?.pointee = VTEncoderInitStatus.softwareFallbackFailed.rawValue
+                obsMacSetError(errOut, "VTCompressionSessionCreate failed on both HW and SW fallback (OSStatus \(err.status))")
+                return nil
+            }
+        }
     }
 
     switch sessionResult {
-    case .success(let (session, actualHW)):
+    case .success(let (session, actualBackend)):
         state.session = session
-        state.isHardware = actualHW
+        state.backend = actualBackend
     case .failure(let err):
+        statusOut?.pointee = VTEncoderInitStatus.softwareFallbackFailed.rawValue
         obsMacSetError(errOut, "VTCompressionSessionCreate failed (OSStatus \(err.status))")
         return nil
     }
@@ -440,12 +542,28 @@ public func obs_mac_vt_create(
         state.outPool = outPool
     }
 
+    statusOut?.pointee = initStatus.rawValue
     if let encoderNameOut {
-        let name = state.isHardware ? "VideoToolbox H.264 (Hardware)" : "VideoToolbox H.264 (Software)"
+        let name: String
+        switch state.backend {
+        case .hardware:
+            name = "VideoToolbox H.264 (Hardware)"
+        case .software:
+            name = "VideoToolbox H.264 (Software)"
+        case .unknown:
+            name = "VideoToolbox H.264 (Unknown)"
+        }
         encoderNameOut.pointee = obsMacMakeCString(name)
     }
 
     return Unmanaged.passRetained(state).toOpaque()
+}
+
+@_cdecl("obs_mac_vt_backend_status")
+public func obs_mac_vt_backend_status(_ handle: UnsafeMutableRawPointer?) -> Int32 {
+    guard let handle else { return VTEncoderBackend.unknown.rawValue }
+    let state = Unmanaged<VTEncoderState>.fromOpaque(handle).takeUnretainedValue()
+    return state.backend.rawValue
 }
 
 @_cdecl("obs_mac_vt_encode_bgra")
@@ -480,10 +598,11 @@ public func obs_mac_vt_encode_bgra(
     state.lock.unlock()
 
     if prevCbErr != noErr {
-        if !emitted && state.isHardware && state.fallbackToSoftware() {
+        if !emitted && state.backend != .software && state.fallbackToSoftware() {
             // Transparently recovered from async first-frame HW failure.
         } else {
-            obsMacSetError(errOut, "VideoToolbox encode callback failed (OSStatus \(prevCbErr))")
+            let role = state.backend == .hardware ? "hardware encoder" : "encoder"
+            obsMacSetError(errOut, "VideoToolbox \(role) failed during recording (OSStatus \(prevCbErr))")
             return false
         }
     }
@@ -578,10 +697,11 @@ private func encodePixelBuffer(
     state.lock.unlock()
 
     if prevCbErr != noErr {
-        if !emitted && state.isHardware && state.fallbackToSoftware() {
+        if !emitted && state.backend != .software && state.fallbackToSoftware() {
             // Transparently recovered from async first-frame HW failure.
         } else {
-            obsMacSetError(errOut, "VideoToolbox encode callback failed (OSStatus \(prevCbErr))")
+            let role = state.backend == .hardware ? "hardware encoder" : "encoder"
+            obsMacSetError(errOut, "VideoToolbox \(role) failed during recording (OSStatus \(prevCbErr))")
             return false
         }
     }
@@ -608,7 +728,7 @@ private func encodePixelBuffer(
         infoFlagsOut: &infoFlags
     )
 
-    if encodeStatus != noErr && !state.firstFrameSent && state.isHardware {
+    if encodeStatus != noErr && !state.firstFrameSent && state.backend != .software {
         if state.fallbackToSoftware(), let swSession = state.session {
             session = swSession
             encodeStatus = VTCompressionSessionEncodeFrame(
@@ -703,7 +823,8 @@ private final class AACEncoderState {
     var inputSliceStart: Int = 0
     var inputSliceEnd: Int = 0
     var isFlushing: Bool = false
-    var scratchInputBuffer: [UInt8] = []
+    var scratchInputPtr: UnsafeMutableRawPointer?
+    var scratchInputCap: Int = 0
     var outputBuffer: [UInt8]
 
     init(
@@ -719,6 +840,10 @@ private final class AACEncoderState {
         self.outputBuffer = [UInt8](repeating: 0, count: self.maxOutputPacketSize)
     }
 
+    deinit {
+        scratchInputPtr?.deallocate()
+    }
+
     func encodeAvailable(flushing: Bool) -> OSStatus {
         self.isFlushing = flushing
         let wholeBytes = (pendingPcm.count / aacChunkBytes) * aacChunkBytes
@@ -727,12 +852,22 @@ private final class AACEncoderState {
         }
 
         if wholeBytes > 0 {
-            scratchInputBuffer = Array(pendingPcm[0..<wholeBytes])
+            if scratchInputPtr == nil || scratchInputCap < wholeBytes {
+                scratchInputPtr?.deallocate()
+                scratchInputPtr = UnsafeMutableRawPointer.allocate(byteCount: wholeBytes, alignment: 16)
+                scratchInputCap = wholeBytes
+            }
+            if let dst = scratchInputPtr {
+                pendingPcm.withUnsafeBytes { raw in
+                    if let src = raw.baseAddress {
+                        memcpy(dst, src, wholeBytes)
+                    }
+                }
+            }
             pendingPcm.removeFirst(wholeBytes)
             inputSliceStart = 0
             inputSliceEnd = wholeBytes
         } else {
-            scratchInputBuffer.removeAll(keepingCapacity: true)
             inputSliceStart = 0
             inputSliceEnd = 0
         }
@@ -832,12 +967,10 @@ private let aacInputDataProc: AudioConverterComplexInputDataProc = {
     ioData.pointee.mNumberBuffers = 1
     ioData.pointee.mBuffers.mNumberChannels = aacChannels
     ioData.pointee.mBuffers.mDataByteSize = UInt32(bytesToGive)
-    state.scratchInputBuffer.withUnsafeMutableBytes { rawBuf in
-        if let base = rawBuf.baseAddress {
-            ioData.pointee.mBuffers.mData = base.advanced(by: offset)
-        } else {
-            ioData.pointee.mBuffers.mData = nil
-        }
+    if let base = state.scratchInputPtr {
+        ioData.pointee.mBuffers.mData = base.advanced(by: offset)
+    } else {
+        ioData.pointee.mBuffers.mData = nil
     }
     return noErr
 }
@@ -1069,4 +1202,131 @@ public func obs_mac_aac_destroy(_ handle: UnsafeMutableRawPointer?) {
     let state = unmanaged.takeUnretainedValue()
     AudioConverterDispose(state.converter)
     unmanaged.release()
+}
+
+// MARK: - Independent AVFoundation MP4 Verification (for Integration Tests)
+
+@_cdecl("obs_mac_verify_mp4_avfoundation")
+public func obs_mac_verify_mp4_avfoundation(
+    _ pathPtr: UnsafePointer<CChar>?,
+    _ videoFramesOut: UnsafeMutablePointer<UInt32>?,
+    _ audioBuffersOut: UnsafeMutablePointer<UInt32>?,
+    _ durationMsOut: UnsafeMutablePointer<UInt64>?,
+    _ errOut: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> Bool {
+    videoFramesOut?.pointee = 0
+    audioBuffersOut?.pointee = 0
+    durationMsOut?.pointee = 0
+
+    guard let pathPtr else {
+        obsMacSetError(errOut, "MP4 path is null")
+        return false
+    }
+    let path = String(cString: pathPtr)
+    let url = URL(fileURLWithPath: path)
+    let asset = AVURLAsset(url: url)
+
+    final class LoadResult: @unchecked Sendable {
+        var videoTracks: [AVAssetTrack] = []
+        var audioTracks: [AVAssetTrack] = []
+        var duration: CMTime = .zero
+        var error: Error?
+    }
+
+    let box = LoadResult()
+    let sem = DispatchSemaphore(value: 0)
+    Task {
+        do {
+            box.videoTracks = try await asset.loadTracks(withMediaType: .video)
+            box.audioTracks = try await asset.loadTracks(withMediaType: .audio)
+            box.duration = try await asset.load(.duration)
+        } catch {
+            box.error = error
+        }
+        sem.signal()
+    }
+    if sem.wait(timeout: .now() + 10.0) == .timedOut {
+        obsMacSetError(errOut, "Timed out loading AVURLAsset tracks")
+        return false
+    }
+    if let err = box.error {
+        obsMacSetError(errOut, "AVURLAsset load failed: \(err.localizedDescription)")
+        return false
+    }
+    guard let vTrack = box.videoTracks.first else {
+        obsMacSetError(errOut, "AVURLAsset found no video track")
+        return false
+    }
+
+    let reader: AVAssetReader
+    do {
+        reader = try AVAssetReader(asset: asset)
+    } catch {
+        obsMacSetError(errOut, "AVAssetReader init failed: \(error.localizedDescription)")
+        return false
+    }
+
+    let videoSettings: [String: Any] = [
+        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+    ]
+    let vOutput = AVAssetReaderTrackOutput(track: vTrack, outputSettings: videoSettings)
+    vOutput.alwaysCopiesSampleData = false
+    guard reader.canAdd(vOutput) else {
+        obsMacSetError(errOut, "AVAssetReader cannot add video output")
+        return false
+    }
+    reader.add(vOutput)
+
+    var aOutput: AVAssetReaderTrackOutput?
+    if let aTrack = box.audioTracks.first {
+        let audioSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsNonInterleaved: false,
+        ]
+        let out = AVAssetReaderTrackOutput(track: aTrack, outputSettings: audioSettings)
+        out.alwaysCopiesSampleData = false
+        if reader.canAdd(out) {
+            reader.add(out)
+            aOutput = out
+        }
+    }
+
+    guard reader.startReading() else {
+        obsMacSetError(errOut, "AVAssetReader failed to start: \(reader.error?.localizedDescription ?? "unknown")")
+        return false
+    }
+
+    var vCount: UInt32 = 0
+    while let sample = vOutput.copyNextSampleBuffer() {
+        if CMSampleBufferGetImageBuffer(sample) != nil {
+            vCount &+= 1
+        }
+    }
+
+    var aCount: UInt32 = 0
+    if let aOutput {
+        while aOutput.copyNextSampleBuffer() != nil {
+            aCount &+= 1
+        }
+    }
+
+    if reader.status == .failed {
+        obsMacSetError(errOut, "AVAssetReader failed during decode: \(reader.error?.localizedDescription ?? "unknown")")
+        return false
+    }
+
+    let durMs: UInt64
+    if box.duration.isValid && !box.duration.isIndefinite {
+        let sec = CMTimeGetSeconds(box.duration)
+        durMs = sec > 0 ? UInt64((sec * 1000.0).rounded()) : 0
+    } else {
+        durMs = 0
+    }
+
+    videoFramesOut?.pointee = vCount
+    audioBuffersOut?.pointee = aCount
+    durationMsOut?.pointee = durMs
+    return true
 }

@@ -270,6 +270,7 @@ pub struct Shared {
     pub outputs: Arc<Mutex<Outputs>>,
     pub sizes: Mutex<Option<CaptureSizes>>,
     last_frame: Mutex<Option<CapturedFrame>>,
+    refreshing_preview: AtomicBool,
     finished: AtomicBool,
     error: Mutex<Option<String>>,
     repaint: Option<eframe::egui::Context>,
@@ -289,6 +290,7 @@ impl Shared {
             outputs: Arc::default(),
             sizes: Mutex::new(None),
             last_frame: Mutex::new(None),
+            refreshing_preview: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             error: Mutex::new(None),
             repaint,
@@ -451,8 +453,6 @@ fn replace_preview(preview: &mut Option<PreviewFrame>, rgba: Vec<u8>, size: [usi
     *preview = Some(PreviewFrame { size, rgba, seq });
 }
 
-static REFRESHING_PREVIEW: AtomicBool = AtomicBool::new(false);
-
 fn refresh_preview(shared: &Shared) {
     let previous_seq = shared.preview.lock().unwrap().as_ref().map(|p| p.seq);
     let width = shared.preview_width.load(Ordering::Relaxed);
@@ -573,8 +573,8 @@ impl Session {
         let callback_ctx = Box::into_raw(Box::new(CallbackState::new(shared.clone(), &opts)));
         let mut err_out: *mut c_char = std::ptr::null_mut();
 
-        // Pass `exclude_self = false` so `NSWindow.sharingType` controls `hide_from_capture` live
-        // in Settings without needing to restart the capture session.
+        // Combine `NSWindow.sharingType` (macOS 13-14) with SCK `excludingApplications` (macOS 15+).
+        let exclude_self = super::sys::is_excluded_from_capture();
         // SAFETY: `callback_ctx` stays valid until `obs_mac_sc_stop` drains all callbacks or until
         // reclaimed below if `obs_mac_sc_start` returns null; `err_out` is a valid out-pointer.
         let handle = unsafe {
@@ -583,7 +583,7 @@ impl Session {
                 window_id,
                 opts.fps.max(1),
                 opts.cursor,
-                false,
+                exclude_self,
                 callback_ctx.cast(),
                 sc_frame_cb,
                 sc_ended_cb,
@@ -664,26 +664,32 @@ impl Session {
     pub fn refresh_preview_if_needed(&self) {
         let shared = &self.shared;
         if !shared.preview_stale.load(Ordering::Acquire)
-            || REFRESHING_PREVIEW.swap(true, Ordering::AcqRel)
+            || shared.refreshing_preview.swap(true, Ordering::AcqRel)
         {
             return;
         }
         if !shared.preview_stale.swap(false, Ordering::AcqRel) {
-            REFRESHING_PREVIEW.store(false, Ordering::Release);
+            shared.refreshing_preview.store(false, Ordering::Release);
             return;
+        }
+        struct ResetGuard(Arc<Shared>);
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                self.0.refreshing_preview.store(false, Ordering::Release);
+            }
         }
         let worker = shared.clone();
         let started = thread::Builder::new()
             .name("preview-refresh".into())
             .spawn(move || {
+                let _guard = ResetGuard(worker.clone());
                 refresh_preview(&worker);
-                REFRESHING_PREVIEW.store(false, Ordering::Release);
                 if let Some(ctx) = &worker.repaint {
                     repaint_for_picture(ctx);
                 }
             });
         if started.is_err() {
-            REFRESHING_PREVIEW.store(false, Ordering::Release);
+            shared.refreshing_preview.store(false, Ordering::Release);
         }
     }
 
@@ -893,7 +899,7 @@ mod tests {
         session.refresh_preview_if_needed();
 
         let deadline = Instant::now() + Duration::from_secs(2);
-        while REFRESHING_PREVIEW.load(Ordering::Acquire) && Instant::now() < deadline {
+        while shared.refreshing_preview.load(Ordering::Acquire) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(

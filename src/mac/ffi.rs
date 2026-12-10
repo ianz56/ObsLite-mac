@@ -112,6 +112,18 @@ unsafe extern "C" {
     ) -> *mut c_void;
     pub fn obs_mac_sc_audio_stop(handle: *mut c_void);
     pub fn obs_mac_sc_audio_destroy(handle: *mut c_void);
+    pub fn obs_mac_test_resample_run(
+        sample_rate: f64,
+        channels: u32,
+        bits_per_channel: u32,
+        is_float: bool,
+        is_non_interleaved: bool,
+        raw_bytes: *const u8,
+        total_bytes: usize,
+        chunk_frames: usize,
+        ctx: *mut c_void,
+        on_samples: ObsMacAudioSamplesCb,
+    ) -> bool;
 
     pub fn obs_mac_camera_start(
         unique_id: *const c_char,
@@ -136,6 +148,21 @@ unsafe extern "C" {
         encoder_name_out: *mut *mut c_char,
         err_out: *mut *mut c_char,
     ) -> *mut c_void;
+    pub fn obs_mac_vt_create_with_mode(
+        in_w: u32,
+        in_h: u32,
+        out_w: u32,
+        out_h: u32,
+        fps: u32,
+        bitrate: u32,
+        mode: i32,
+        ctx: *mut c_void,
+        on_packet: ObsMacVideoPacketCb,
+        status_out: *mut i32,
+        encoder_name_out: *mut *mut c_char,
+        err_out: *mut *mut c_char,
+    ) -> *mut c_void;
+    pub fn obs_mac_vt_backend_status(handle: *mut c_void) -> i32;
     pub fn obs_mac_vt_encode_bgra(
         handle: *mut c_void,
         bgra: *const u8,
@@ -171,6 +198,13 @@ unsafe extern "C" {
     ) -> bool;
     pub fn obs_mac_aac_flush(handle: *mut c_void, err_out: *mut *mut c_char) -> bool;
     pub fn obs_mac_aac_destroy(handle: *mut c_void);
+    pub fn obs_mac_verify_mp4_avfoundation(
+        path: *const c_char,
+        video_frames_out: *mut u32,
+        audio_buffers_out: *mut u32,
+        duration_ms_out: *mut u64,
+        err_out: *mut *mut c_char,
+    ) -> bool;
 
     pub fn obs_mac_hotkeys_create(
         ctx: *mut c_void,

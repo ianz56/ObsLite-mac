@@ -2,11 +2,21 @@
 
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/17716/badge)](https://www.bestpractices.dev/projects/17716)
 
+> **macOS-Focused Unofficial Fork (`ObsLite-mac`):** `ianz56/ObsLite-mac` is an unofficial,
+> macOS-focused fork of upstream [25Dark25/ObsLite](https://github.com/25Dark25/ObsLite).
+> It builds, tests, packages, and releases **exclusively for macOS** (Intel `x86_64` and Apple
+> Silicon `arm64` Universal `.app`/`.dmg`, minimum deployment target **macOS 13.0**) independently
+> of upstream. Windows/Linux source code (`src/win/`, `src/linux/`, `installer/`,
+> `packaging/flatpak/`) and shared modules are intentionally preserved for ongoing upstream
+> compatibility and synchronization, while inherited Windows/Linux CI/CD workflows are retired in
+> [`.github/workflows-upstream/`](.github/workflows-upstream/).
+
 Lightweight screen recorder for Windows, Linux, and macOS, a small alternative to OBS Studio for recording:
 on Windows a single ~8 MB `.exe`, on Linux a ~4 MB Flatpak, and on macOS a native universal `.app`/`.dmg` (`x86_64` + `arm64`), with no bundled browser. The interface
 follows OBS Studio, so OBS users find everything where they expect it.
 
-**Website and downloads: <https://25dark25.github.io/ObsLite/>** (in the same 11 languages as the app)
+**Upstream website and Windows/Linux downloads: <https://25dark25.github.io/ObsLite/>** (in the same 11 languages as the app);
+**macOS downloads: <https://github.com/ianz56/ObsLite-mac/releases>**
 
 > **Obs Lite is an independent project.** It is not affiliated with, endorsed by or sponsored by
 > the OBS Project or OBS Studio. "OBS" and "OBS Studio" are trademarks of their respective owners.
@@ -100,8 +110,9 @@ macOS requires explicit Privacy & Security (TCC) consent the first time each cap
 
 ## Quick start
 
-1. Download from [Releases](https://github.com/25Dark25/ObsLite/releases) and
-   [verify](#verifying-a-release) either:
+1. Download Windows/Linux builds from upstream [Releases](https://github.com/25Dark25/ObsLite/releases)
+   or macOS Universal builds from [`ObsLite-mac` Releases](https://github.com/ianz56/ObsLite-mac/releases)
+   and [verify](#verifying-a-release):
    - `obs-lite-X.Y.Z-windows-x64.msi`, the installer: it needs no administrator rights, installs
      to `%LOCALAPPDATA%\Programs\obs-lite`, adds *Obs Lite* to the Start menu and, if you tick the
      box, to the desktop. A newer `.msi` upgrades it in place; uninstall it from *Settings › Apps*.
@@ -115,9 +126,10 @@ macOS requires explicit Privacy & Security (TCC) consent the first time each cap
    - **Arch Linux** (unofficial community repository, [obslite-arch](https://github.com/jaweed3/obslite-arch)):
      add the repository to `/etc/pacman.conf` and install with `sudo pacman -Syu obs-lite`
      (no Flatpak runtime required).
-   - **macOS (`obs-lite-X.Y.Z-macos-universal.dmg` / `Obs Lite.app`)**: open the `.dmg` and drag
+   - **macOS (`obs-lite-X.Y.Z-macos-universal.dmg` or `obs-lite-X.Y.Z-macos-universal-unsigned.dmg` / `.app.zip`)**:
+     download from [`ObsLite-mac` Releases](https://github.com/ianz56/ObsLite-mac/releases), open the `.dmg`, and drag
      *Obs Lite.app* to *Applications*.
-     > **Unsigned development builds:** When built without Developer ID signing/notarization secrets,
+     > **Unsigned development builds (`-unsigned`):** When built without Developer ID signing/notarization secrets,
      > macOS Gatekeeper will block first launch from the Finder. Right-click *Obs Lite.app* › *Open*
      > (or clear the quarantine attribute on a locally trusted build with
      > `xattr -dr com.apple.quarantine "/Applications/Obs Lite.app"`).
@@ -334,6 +346,11 @@ Recordings are named after their start time (`2026-10-16 13-45-02.mp4`) and scre
 
 ## macOS
 
+`ObsLite-mac` maintains an active macOS-only CI/CD pipeline (`.github/workflows/macos.yml` and
+`.github/workflows/macos-release.yml`) while preserving upstream Windows/Linux source code and
+shared abstractions for periodic upstream synchronization (`upstream-sync/YYYY-MM-DD` branches
+sourced from read-only `25Dark25/ObsLite`).
+
 The macOS port implements the shared `crate::platform` interface using native Apple frameworks via
 a compiled Swift static bridge (`native/macos/*.swift`) linked into Rust (`src/mac/*.rs`).
 
@@ -398,6 +415,27 @@ command above), and an SBOM in CycloneDX format for each system (`*.cdx.json`): 
 compiled into the program, with their versions, licenses and hashes.
 
 `gpg` ships with [Gpg4win](https://gpg4win.org/) and with Git for Windows.
+
+### Verifying macOS releases (`ObsLite-mac`)
+
+Upstream `25Dark25`'s OpenPGP `.asc` signatures above apply only to upstream Windows and Linux releases.
+Universal macOS releases from [`ianz56/ObsLite-mac`](https://github.com/ianz56/ObsLite-mac/releases)
+include `SHA256SUMS`, CycloneDX SBOMs (`obs-lite-<version>-macos-{x86_64,arm64}.cdx.json`), and a
+GitHub build provenance attestation bundle (`obs-lite-<version>-macos.sigstore.json`):
+
+```sh
+shasum -a 256 -c SHA256SUMS
+gh attestation verify obs-lite-<version>-macos-universal-unsigned.dmg \
+  -R ianz56/ObsLite-mac \
+  --bundle obs-lite-<version>-macos.sigstore.json
+```
+
+When signed and notarized with Apple Developer ID credentials, also verify the bundle signature and Gatekeeper assessment:
+
+```sh
+codesign --verify --strict --verbose=2 "/Applications/Obs Lite.app"
+spctl --assess --type execute --verbose "/Applications/Obs Lite.app"
+```
 
 ## Code signing policy
 

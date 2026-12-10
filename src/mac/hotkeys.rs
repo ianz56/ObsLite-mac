@@ -414,4 +414,22 @@ mod tests {
         assert!(hotkeys.take_unassigned().is_empty());
         hotkeys.unbind();
     }
+
+    #[test]
+    fn repeated_create_bind_and_cross_thread_drop_is_safe() {
+        for _ in 0..8 {
+            let mut hotkeys = GlobalHotkeys::new(|_, _| {}).expect("Carbon hotkey manager");
+            let failed = hotkeys.bind(&[Binding {
+                id: "rec",
+                description: "Record".into(),
+                text: "Ctrl+Alt+F13".into(),
+            }]);
+            assert!(failed.is_empty(), "unexpected bind failure: {failed:?}");
+            let handle = std::thread::spawn(move || {
+                hotkeys.unbind();
+                drop(hotkeys);
+            });
+            handle.join().expect("hotkey drop thread must not panic");
+        }
+    }
 }
