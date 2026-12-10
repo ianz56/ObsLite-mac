@@ -186,6 +186,13 @@ unsafe extern "C" {
     ) -> bool;
     pub fn obs_mac_aac_flush(handle: *mut c_void, err_out: *mut *mut c_char) -> bool;
     pub fn obs_mac_aac_destroy(handle: *mut c_void);
+    pub fn obs_mac_verify_mp4_avfoundation(
+        path: *const c_char,
+        video_frames_out: *mut u32,
+        audio_buffers_out: *mut u32,
+        duration_ms_out: *mut u64,
+        err_out: *mut *mut c_char,
+    ) -> bool;
 
     pub fn obs_mac_hotkeys_create(
         ctx: *mut c_void,

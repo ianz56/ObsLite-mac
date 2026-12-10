@@ -200,6 +200,13 @@ bool obs_mac_aac_encode_s16(
 );
 bool obs_mac_aac_flush(void* handle, char** err_out);
 void obs_mac_aac_destroy(void* handle);
+bool obs_mac_verify_mp4_avfoundation(
+    const char* path,
+    uint32_t* video_frames_out,
+    uint32_t* audio_buffers_out,
+    uint64_t* duration_ms_out,
+    char** err_out
+);
 
 // Carbon Hotkeys & OS Integration
 typedef void (*ObsMacHotkeyEventCb)(void* ctx, uint32_t hotkey_id, bool down);

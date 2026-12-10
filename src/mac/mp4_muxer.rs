@@ -119,7 +119,9 @@ impl Muxer for Mp4 {
     }
 
     fn write(&self, video: bool, packet: &Packet) -> Result<(), String> {
-        let rel_time = packet.time - self.start;
+        let Some(rel_time) = packet.time.checked_sub(self.start) else {
+            return Ok(());
+        };
         if rel_time < 0 || (!video && self.audio_rate.is_none()) {
             return Ok(());
         }
@@ -129,7 +131,7 @@ impl Muxer for Mp4 {
             return Ok(());
         }
 
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.file.is_none() {
             return Err("MP4 file is already closed".to_owned());
         }
@@ -145,8 +147,9 @@ impl Muxer for Mp4 {
 
             let dur_100ns = packet.duration.max(1);
             let dur = dur_100ns.min(i64::from(u32::MAX)) as u32;
-            state.fragment_video_dur_100ns += dur_100ns;
-            state.fragment_bytes += packet.data.len();
+            state.fragment_video_dur_100ns =
+                state.fragment_video_dur_100ns.saturating_add(dur_100ns);
+            state.fragment_bytes = state.fragment_bytes.saturating_add(packet.data.len());
             state.video_samples.push(BufferedSample {
                 data: packet.data.clone(),
                 duration: dur,
@@ -155,7 +158,7 @@ impl Muxer for Mp4 {
         } else if let Some(rate) = self.audio_rate {
             let dur = ((packet.duration.max(1) as u128 * u128::from(rate) + 5_000_000) / 10_000_000)
                 .clamp(1, u128::from(u32::MAX)) as u32;
-            state.fragment_bytes += packet.data.len();
+            state.fragment_bytes = state.fragment_bytes.saturating_add(packet.data.len());
             state.audio_samples.push(BufferedSample {
                 data: packet.data.clone(),
                 duration: dur,
@@ -219,7 +222,8 @@ fn flush_locked(state: &mut Mp4State) -> Result<(), String> {
     let audio_bytes: usize = state.audio_samples.iter().map(|s| s.data.len()).sum();
     let total_mdat_payload = video_bytes
         .checked_add(audio_bytes)
-        .and_then(|n| u32::try_from(n + 8).ok())
+        .and_then(|n| n.checked_add(8))
+        .and_then(|n| u32::try_from(n).ok())
         .ok_or_else(|| "fragment mdat exceeds 4 GiB".to_owned())?;
 
     let mut moof_children = Vec::new();
@@ -246,11 +250,18 @@ fn flush_locked(state: &mut Mp4State) -> Result<(), String> {
     let moof_len = moof.len();
 
     if let Some(pos) = video_data_offset_pos {
-        let offset = (moof_len + 8) as i32;
+        let offset = moof_len
+            .checked_add(8)
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| "fragment trun data_offset exceeds i32::MAX".to_owned())?;
         moof[pos..pos + 4].copy_from_slice(&offset.to_be_bytes());
     }
     if let Some(pos) = audio_data_offset_pos {
-        let offset = (moof_len + 8 + video_bytes) as i32;
+        let offset = moof_len
+            .checked_add(8)
+            .and_then(|n| n.checked_add(video_bytes))
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| "fragment trun data_offset exceeds i32::MAX".to_owned())?;
         moof[pos..pos + 4].copy_from_slice(&offset.to_be_bytes());
     }
 
@@ -260,11 +271,11 @@ fn flush_locked(state: &mut Mp4State) -> Result<(), String> {
     out.extend_from_slice(b"mdat");
     for s in &state.video_samples {
         out.extend_from_slice(&s.data);
-        state.video_decode_time += u64::from(s.duration);
+        state.video_decode_time = state.video_decode_time.saturating_add(u64::from(s.duration));
     }
     for s in &state.audio_samples {
         out.extend_from_slice(&s.data);
-        state.audio_decode_time += u64::from(s.duration);
+        state.audio_decode_time = state.audio_decode_time.saturating_add(u64::from(s.duration));
     }
 
     file.write_all(&out).map_err(|e| e.to_string())?;
@@ -312,7 +323,7 @@ fn build_traf(
 }
 
 fn box_bytes(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
-    let size = (body.len() + 8) as u32;
+    let size = u32::try_from(body.len().saturating_add(8)).expect("ISO BMFF box exceeds 4 GiB");
     let mut out = Vec::with_capacity(body.len() + 8);
     out.extend_from_slice(&size.to_be_bytes());
     out.extend_from_slice(kind);
@@ -522,18 +533,61 @@ fn build_audio_trak(sample_rate: u32, channels: u16, asc: &[u8]) -> Vec<u8> {
     box_bytes(b"trak", &trak_body)
 }
 
+fn push_esds_len(out: &mut Vec<u8>, len: usize) {
+    if len < 0x80 {
+        out.push(len as u8);
+        return;
+    }
+    let mut parts = [0u8; 4];
+    let mut count = 0usize;
+    let mut rem = len;
+    loop {
+        parts[count] = (rem & 0x7F) as u8;
+        rem >>= 7;
+        count += 1;
+        if rem == 0 || count == 4 {
+            break;
+        }
+    }
+    for i in (0..count).rev() {
+        let mut b = parts[i];
+        if i > 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+    }
+}
+
+fn esds_len_encoded_size(len: usize) -> usize {
+    if len < 0x80 {
+        1
+    } else if len < 0x4000 {
+        2
+    } else if len < 0x20_0000 {
+        3
+    } else {
+        4
+    }
+}
+
 fn build_esds(asc: &[u8]) -> Vec<u8> {
-    let asc_len = asc.len().min(127);
-    let mut esds = Vec::with_capacity(28 + asc_len);
+    let dsi_payload_len = asc.len();
+    let dsi_box_len = 1 + esds_len_encoded_size(dsi_payload_len) + dsi_payload_len;
+    let dcd_payload_len = 13 + dsi_box_len;
+    let dcd_box_len = 1 + esds_len_encoded_size(dcd_payload_len) + dcd_payload_len;
+    let sl_box_len = 3;
+    let es_payload_len = 3 + dcd_box_len + sl_box_len;
+
+    let mut esds = Vec::with_capacity(1 + esds_len_encoded_size(es_payload_len) + es_payload_len);
     // ES_Descriptor (tag 0x03)
     esds.push(0x03);
-    esds.push((23 + asc_len) as u8);
+    push_esds_len(&mut esds, es_payload_len);
     esds.extend_from_slice(&2u16.to_be_bytes()); // ES_ID
     esds.push(0x00); // flags
 
     // DecoderConfigDescriptor (tag 0x04)
     esds.push(0x04);
-    esds.push((15 + asc_len) as u8);
+    push_esds_len(&mut esds, dcd_payload_len);
     esds.push(0x40); // objectTypeIndication: MPEG-4 Audio
     esds.push(0x15); // streamType: AudioStream (5 << 2 | 1)
     esds.extend_from_slice(&[0x00, 0x00, 0x00]); // bufferSizeDB
@@ -542,8 +596,8 @@ fn build_esds(asc: &[u8]) -> Vec<u8> {
 
     // DecoderSpecificInfo (tag 0x05)
     esds.push(0x05);
-    esds.push(asc_len as u8);
-    esds.extend_from_slice(&asc[..asc_len]);
+    push_esds_len(&mut esds, dsi_payload_len);
+    esds.extend_from_slice(asc);
 
     // SLConfigDescriptor (tag 0x06)
     esds.push(0x06);
@@ -805,6 +859,106 @@ mod tests {
         assert_eq!(repaired_boxes.last().map(|b| b.2), Some(*b"moov"));
         assert!(!repaired_boxes.iter().any(|b| &b.2 == b"moof"));
 
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn esds_encodes_long_asc_with_multibyte_iso14496_lengths() {
+        let asc = vec![0x11; 120];
+        let esds_box = build_esds(&asc);
+        // Full box header (12 bytes: 4 size + 4 'esds' + 4 version/flags)
+        let body = &esds_box[12..];
+        assert_eq!(body[0], 0x03); // ES_Descriptor
+        // payload len > 127 => 2-byte expandable length with MSB set on first byte
+        assert!(body[1] & 0x80 != 0, "expected continuation bit on ES_Descriptor length");
+        let es_len = (((body[1] & 0x7F) as usize) << 7) | (body[2] as usize);
+        assert_eq!(3 + es_len, body.len());
+
+        // DecoderConfigDescriptor starts at offset 3 + 3 = 6
+        assert_eq!(body[6], 0x04);
+        assert!(body[7] & 0x80 != 0, "expected continuation bit on DecoderConfigDescriptor length");
+        let dcd_len = (((body[7] & 0x7F) as usize) << 7) | (body[8] as usize);
+        assert_eq!(dcd_len, 13 + 2 + 120);
+
+        // DecoderSpecificInfo starts at offset 6 + 3 + 13 = 22
+        assert_eq!(body[22], 0x05);
+        assert_eq!(body[23], 120);
+        assert_eq!(&body[24..24 + 120], asc.as_slice());
+        assert_eq!(&body[24 + 120..], &[0x06, 0x01, 0x02]);
+    }
+
+    #[test]
+    fn mp4_defragment_handles_offsets_past_4gib_with_co64() {
+        use std::io::{Seek, SeekFrom};
+
+        let path = temp_mp4("past-4gib");
+        let video = sample_video_format();
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+
+        let ftyp = build_ftyp();
+        let moov = build_init_moov(
+            1280,
+            720,
+            match &video {
+                MediaFormat::Video { avcc, .. } => avcc,
+                _ => unreachable!(),
+            },
+            None,
+        );
+        f.write_all(&ftyp).unwrap();
+        f.write_all(&moov).unwrap();
+
+        // Append a huge sparse `free` box (large 64-bit size box) pushing the fragment past 4 GiB.
+        let pad_size: u64 = 0x1_0000_2000;
+        let mut free_hdr = Vec::with_capacity(16);
+        free_hdr.extend_from_slice(&1u32.to_be_bytes());
+        free_hdr.extend_from_slice(b"free");
+        free_hdr.extend_from_slice(&pad_size.to_be_bytes());
+        f.write_all(&free_hdr).unwrap();
+        f.seek(SeekFrom::Current((pad_size - 16) as i64)).unwrap();
+
+        let sample = BufferedSample {
+            data: vec![0x65; 256].into(),
+            duration: 333_333,
+            key: true,
+        };
+        let (traf, rel_pos) = build_traf(1, 0, &[sample], true);
+        let mut moof_children = Vec::new();
+        moof_children.extend_from_slice(&full_box(b"mfhd", 0, 0, &1u32.to_be_bytes()));
+        let offset_pos = 8 + moof_children.len() + rel_pos;
+        moof_children.extend_from_slice(&traf);
+        let mut moof = box_bytes(b"moof", &moof_children);
+        let data_offset = (moof.len() + 8) as i32;
+        moof[offset_pos..offset_pos + 4].copy_from_slice(&data_offset.to_be_bytes());
+
+        f.write_all(&moof).unwrap();
+        f.write_all(&((8 + 256) as u32).to_be_bytes()).unwrap();
+        f.write_all(b"mdat").unwrap();
+        f.write_all(&vec![0x65; 256]).unwrap();
+        f.flush().unwrap();
+        drop(f);
+
+        crate::mp4::defragment(&path).unwrap();
+        assert!(!crate::mp4::repair(&path).unwrap());
+
+        // Inspect trailing moov box to verify co64 is emitted for >4 GiB chunk offset.
+        use std::io::Read;
+        let mut f = File::open(&path).unwrap();
+        let file_len = f.metadata().unwrap().len();
+        f.seek(SeekFrom::Start(file_len.saturating_sub(4096))).unwrap();
+        let mut tail = Vec::new();
+        f.read_to_end(&mut tail).unwrap();
+        assert!(
+            tail.windows(4).any(|w| w == b"co64"),
+            "expected co64 chunk offset box for >4 GiB MP4"
+        );
+        drop(f);
         std::fs::remove_file(&path).unwrap();
     }
 }

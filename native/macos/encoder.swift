@@ -1,3 +1,4 @@
+import AVFoundation
 import AudioToolbox
 import CoreMedia
 import CoreVideo
@@ -1201,4 +1202,131 @@ public func obs_mac_aac_destroy(_ handle: UnsafeMutableRawPointer?) {
     let state = unmanaged.takeUnretainedValue()
     AudioConverterDispose(state.converter)
     unmanaged.release()
+}
+
+// MARK: - Independent AVFoundation MP4 Verification (for Integration Tests)
+
+@_cdecl("obs_mac_verify_mp4_avfoundation")
+public func obs_mac_verify_mp4_avfoundation(
+    _ pathPtr: UnsafePointer<CChar>?,
+    _ videoFramesOut: UnsafeMutablePointer<UInt32>?,
+    _ audioBuffersOut: UnsafeMutablePointer<UInt32>?,
+    _ durationMsOut: UnsafeMutablePointer<UInt64>?,
+    _ errOut: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> Bool {
+    videoFramesOut?.pointee = 0
+    audioBuffersOut?.pointee = 0
+    durationMsOut?.pointee = 0
+
+    guard let pathPtr else {
+        obsMacSetError(errOut, "MP4 path is null")
+        return false
+    }
+    let path = String(cString: pathPtr)
+    let url = URL(fileURLWithPath: path)
+    let asset = AVURLAsset(url: url)
+
+    final class LoadResult: @unchecked Sendable {
+        var videoTracks: [AVAssetTrack] = []
+        var audioTracks: [AVAssetTrack] = []
+        var duration: CMTime = .zero
+        var error: Error?
+    }
+
+    let box = LoadResult()
+    let sem = DispatchSemaphore(value: 0)
+    Task {
+        do {
+            box.videoTracks = try await asset.loadTracks(withMediaType: .video)
+            box.audioTracks = try await asset.loadTracks(withMediaType: .audio)
+            box.duration = try await asset.load(.duration)
+        } catch {
+            box.error = error
+        }
+        sem.signal()
+    }
+    if sem.wait(timeout: .now() + 10.0) == .timedOut {
+        obsMacSetError(errOut, "Timed out loading AVURLAsset tracks")
+        return false
+    }
+    if let err = box.error {
+        obsMacSetError(errOut, "AVURLAsset load failed: \(err.localizedDescription)")
+        return false
+    }
+    guard let vTrack = box.videoTracks.first else {
+        obsMacSetError(errOut, "AVURLAsset found no video track")
+        return false
+    }
+
+    let reader: AVAssetReader
+    do {
+        reader = try AVAssetReader(asset: asset)
+    } catch {
+        obsMacSetError(errOut, "AVAssetReader init failed: \(error.localizedDescription)")
+        return false
+    }
+
+    let videoSettings: [String: Any] = [
+        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+    ]
+    let vOutput = AVAssetReaderTrackOutput(track: vTrack, outputSettings: videoSettings)
+    vOutput.alwaysCopiesSampleData = false
+    guard reader.canAdd(vOutput) else {
+        obsMacSetError(errOut, "AVAssetReader cannot add video output")
+        return false
+    }
+    reader.add(vOutput)
+
+    var aOutput: AVAssetReaderTrackOutput?
+    if let aTrack = box.audioTracks.first {
+        let audioSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsNonInterleaved: false,
+        ]
+        let out = AVAssetReaderTrackOutput(track: aTrack, outputSettings: audioSettings)
+        out.alwaysCopiesSampleData = false
+        if reader.canAdd(out) {
+            reader.add(out)
+            aOutput = out
+        }
+    }
+
+    guard reader.startReading() else {
+        obsMacSetError(errOut, "AVAssetReader failed to start: \(reader.error?.localizedDescription ?? "unknown")")
+        return false
+    }
+
+    var vCount: UInt32 = 0
+    while let sample = vOutput.copyNextSampleBuffer() {
+        if CMSampleBufferGetImageBuffer(sample) != nil {
+            vCount &+= 1
+        }
+    }
+
+    var aCount: UInt32 = 0
+    if let aOutput {
+        while aOutput.copyNextSampleBuffer() != nil {
+            aCount &+= 1
+        }
+    }
+
+    if reader.status == .failed {
+        obsMacSetError(errOut, "AVAssetReader failed during decode: \(reader.error?.localizedDescription ?? "unknown")")
+        return false
+    }
+
+    let durMs: UInt64
+    if box.duration.isValid && !box.duration.isIndefinite {
+        let sec = CMTimeGetSeconds(box.duration)
+        durMs = sec > 0 ? UInt64((sec * 1000.0).rounded()) : 0
+    } else {
+        durMs = 0
+    }
+
+    videoFramesOut?.pointee = vCount
+    audioBuffersOut?.pointee = aCount
+    durationMsOut?.pointee = durMs
+    return true
 }
